@@ -27,7 +27,10 @@ def mock_response(method: str, path: str, body: dict) -> dict:
 		# The CSI names its TAN, and the download has only the request's id to go by.
 		return {"request_id": f"MOCK-csi-{body['tan']}", "status": "otp_sent", "attempts_left": 5}
 	if kind == "traces":
-		return {"session_id": "mock", "status": "ready"}
+		return {
+			"session_id": f"MOCK-traces-{body['tan']}",
+			"status": "ready",
+		}  # challan calls name only the session
 	if kind == "challans":
 		return _challans(rest[0], body)
 	if kind == "efile":
@@ -77,7 +80,7 @@ def _efile(method: str, rest: list, body: dict) -> dict:
 
 def _challans(action: str, body: dict) -> dict:
 	"""TRACES has every challan recorded for the TAN, plus one deposited on the last day searched."""
-	filters = {"tan": body["tan"], "docstatus": ("<", 2)}
+	filters = {"tan": body["session_id"].rsplit("-", 1)[-1], "docstatus": ("<", 2)}
 	if action == "lookup":
 		filters |= {
 			"bsr_code": body["bsr_code"],

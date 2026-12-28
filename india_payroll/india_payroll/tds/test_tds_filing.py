@@ -495,15 +495,16 @@ class TestTracesChallans(_APITestCase):
 		)
 		with self.assertRaisesRegex(TDSAPIError, "refused the query"):
 			self._lookup()
-		self.assertIsNone(challans._get_password(TAN), "another try would count as a wrong login")
+		self.use_api(_refused(422, "login_refused", "The account is locked."))
+		with self.assertRaisesRegex(TDSAPIError, "account is locked"):
+			challans.open_traces_session(TDSClient(), TAN, "traces-password")
 
-	def test_password_is_encrypted_in_the_cache_and_kept_per_user(self):
-		key = challans._password_key(TAN)
-		cached = frappe.cache.get_value(key, user=True, expires=True)
-		self.assertNotIn("traces-password", cached)
-		self.assertTrue(0 < frappe.cache.ttl(frappe.cache.make_key(key, user=True)) <= challans.PASSWORD_TTL)
+	def test_only_the_session_is_kept_and_per_user(self):
+		key = challans._session_key(TAN)
+		self.assertEqual(frappe.cache.get_value(key, user=True, expires=True), "S1")
+		self.assertTrue(0 < frappe.cache.ttl(frappe.cache.make_key(key, user=True)) <= challans.SESSION_TTL)
 		with self.set_user("Guest"):
-			self.assertIsNone(challans._get_password(TAN))
+			self.assertIsNone(frappe.cache.get_value(key, user=True, expires=True))
 
 	def test_traces_values(self):
 		found = challans.traces_values(TRACES_CHALLAN)
