@@ -247,7 +247,7 @@ class TestClient(_APITestCase):
 	def test_a_failed_download_does_not_show_the_signature(self):
 		self.use_api()
 		with self.assertRaises(TDSAPIError) as raised:
-			TDSClient().fetch_file(SIGNED_URL.format("gone.txt"))
+			TDSClient().fetch_file(SIGNED_URL.format("gone.zip"))
 		self.assertIn("404", str(raised.exception))
 		self.assertNotIn("secret-signature", str(raised.exception))
 
@@ -635,9 +635,9 @@ def _supported_return(**values):
 
 
 class TestSkipValidation(IntegrationTestCase):
-	def test_skipped_status_unblocks_txt_generation(self):
-		self.assertIn(filing.SKIPPED_STATUS, filing.TXT_READY_STATUSES)
-		self.assertIn("Validated", filing.TXT_READY_STATUSES)
+	def test_skipped_status_unblocks_the_fvu(self):
+		self.assertIn(filing.SKIPPED_STATUS, filing.FVU_READY_STATUSES)
+		self.assertIn("Validated", filing.FVU_READY_STATUSES)
 
 	def test_skipped_status_is_not_an_in_progress_state(self):
 		# Otherwise every later step would report "still in progress".
@@ -660,11 +660,11 @@ class TestSkipValidation(IntegrationTestCase):
 			self.assertRaises(frappe.ValidationError, filing.skip_validation, "TDS-RET-X", "because")
 
 	def test_cannot_skip_while_another_step_runs(self):
-		doc = _supported_return(docstatus=0, filing_status="Generating TXT")
+		doc = _supported_return(docstatus=0, filing_status="Generating FVU")
 		with patch.object(filing.frappe, "get_doc", return_value=doc):
 			with self.assertRaises(frappe.ValidationError) as ctx:
 				filing.skip_validation("TDS-RET-X", "because")
-		self.assertIn("Generating TXT", str(ctx.exception))
+		self.assertIn("Generating FVU", str(ctx.exception))
 
 
 SCHEMA = json.loads((Path(__file__).parent / "test_data" / "statement_138.schema.json").read_text())
@@ -1141,49 +1141,45 @@ class TestFilingSteps(_ReturnTestCase):
 	def test_a_clean_check_says_so(self):
 		self.assertEqual(filing.notice_messages({"lines": [], "summary": {"total": 0}}, {}), [])
 
-	def test_generate_txt_clears_only_what_was_made_from_the_old_one(self):
-		self.doc.db_set(
-			{
-				"filing_status": "Validated",
-				"csi_file": "/private/files/x.csi",
-				"fvu_file": "/private/files/x.zip",
-				"form_27a": "/private/files/x.pdf",
-			}
-		)
-		api = self.use_api(_created("json"))
-		self._run("generate_txt")
-		self.assertEqual(api.calls[0].path, "txt/jobs")
-		body = json.loads(api.uploads["upload-json"])
-		self.assertEqual(_schema_errors(body, SCHEMA["$defs"]["statement_138"]), [])
-
-		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("s.txt")), files={"s.txt": b"1^FH^\r\n"})
-		self._poll()
-		self.assertEqual(self.doc.filing_status, "TXT Generated")
-		self.assertEqual(self._attachment("txt_file"), b"1^FH^\r\n")
-		self.assertIsNone(self.doc.fvu_file)
-		self.assertIsNone(self.doc.form_27a)
-		# The CSI does not depend on the TXT, and getting it again takes an OTP.
-		self.assertEqual(self.doc.csi_file, "/private/files/x.csi")
-
 	def test_generate_fvu(self):
-		filing._attach(self.doc, "txt_file", "s.txt", b"TXT")
+		self.assertRaisesRegex(
+			frappe.ValidationError, "Validate", filing._check_precondition, self.doc, "generate_fvu"
+		)
+		self.doc.db_set("filing_status", "Validated")
 		self.assertRaisesRegex(
 			frappe.ValidationError, "CSI", filing._check_precondition, self.doc, "generate_fvu"
 		)
 		filing._attach(self.doc, "csi_file", "s.csi", b"CSI")
+		self.doc.db_set({"fvu_file": "/private/files/old.zip", "form_27a": "/private/files/old.pdf"})
 
-		api = self.use_api(_created("txt", "csi"))
+		api = self.use_api(_created("json", "txt", "csi"))
 		self._run("generate_fvu")
 		self.assertEqual(api.calls[0].path, "fvu/jobs")
 		self.assertEqual(api.calls[0].body["filing_type"], "regular")
-		self.assertEqual(api.uploads, {"upload-txt": b"TXT", "upload-csi": b"CSI"})
+		self.assertEqual(api.uploads.keys(), {"upload-json", "upload-csi"})
+		self.assertEqual(api.uploads["upload-csi"], b"CSI")
+		body = json.loads(api.uploads["upload-json"])
+		self.assertEqual(_schema_errors(body, SCHEMA["$defs"]["statement_138"]), [])
+		# An FVU of an older statement must not be there to file, whatever happens to this job.
+		self.assertFalse(self.doc.fvu_file or self.doc.form_27a)
+		self.assertTrue(self.doc.csi_file)
 
-		output = _zip(**{"138RQ2__fvu": "FVU", "Form27A__pdf": PDF, "errors__json": "[]"})
+		output = _zip(
+			**{"138RQ2__txt": "1^FH^", "138RQ2__fvu": "FVU", "Form27A__pdf": PDF, "errors__json": "[]"}
+		)
 		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("o.zip")), files={"o.zip": output})
 		self._poll()
 		self.assertEqual(self.doc.filing_status, "FVU Generated")
 		self.assertEqual(self._attachment("fvu_file"), output)
+		self.assertEqual(self._attachment("txt_file"), b"1^FH^")
 		self.assertTrue(self._attachment("form_27a").startswith(b"%PDF"))
+
+	def test_a_failed_fvu_does_not_need_a_new_validation(self):
+		self.doc.add_action("Validate", "succeeded", save=False)
+		self.doc.set_status("Failed", save=False)
+		self.assertTrue(filing._is_validated(self.doc))
+		self.doc.add_action("Validate", "Failed", save=False)
+		self.assertFalse(filing._is_validated(self.doc))
 
 	def test_fvu_errors_are_shown_with_the_report_attached(self):
 		self._open("generate_fvu", "running")
@@ -1223,7 +1219,7 @@ class TestFilingSteps(_ReturnTestCase):
 		key = filing.idempotency_key(self.doc, "validate")
 		self.assertRegex(key, r"^[0-9a-f]{32}$")
 		self.assertEqual(filing.idempotency_key(self.doc, "validate"), key)
-		self.assertNotEqual(filing.idempotency_key(self.doc, "generate_txt"), key)
+		self.assertNotEqual(filing.idempotency_key(self.doc, "generate_fvu"), key)
 		with patch.object(filing, "get_encryption_key", return_value="another-site"):
 			self.assertNotEqual(filing.idempotency_key(self.doc, "validate"), key)
 		self.doc.add_action("Validate", "failed", save=False)
@@ -1234,7 +1230,7 @@ class TestPolling(_ReturnTestCase):
 	def test_submitted_return_or_one_without_a_job_is_not_polled(self):
 		api = self.use_api()
 		self._poll()
-		self._open("generate_txt")
+		self._open("generate_fvu")
 		self.doc.db_set("docstatus", 1)
 		self._poll()
 		self.assertEqual(api.calls, [])
@@ -1265,30 +1261,30 @@ class TestPolling(_ReturnTestCase):
 			self.assertEqual(self.doc.get_open_job() is None, given_up, (status, minutes))
 
 	def test_an_outage_leaves_the_job_open(self):
-		self._open("generate_txt", "running")
+		self._open("generate_fvu", "running")
 		self.use_api(*[_response(503)] * 3)
 		self._poll()
-		self.assertEqual(self.doc.filing_status, "Generating TXT")
+		self.assertEqual(self.doc.filing_status, "Generating FVU")
 		self.assertTrue(self.doc.get_open_job())
 
 	def test_a_job_the_api_does_not_know_is_closed(self):
-		self._open("generate_txt", "running")
+		self._open("generate_fvu", "running")
 		self.use_api(_refused(404, "not_found", "No such job."))
 		self._poll()
 		self.assertEqual(self.doc.filing_status, "Failed")
-		self.assertIn("Run Generate TXT again", self.doc.filing_actions[-1].message)
+		self.assertIn("Run Generate FVU again", self.doc.filing_actions[-1].message)
 		self.assertIsNone(self.doc.get_open_job())
 
 	def test_an_expired_result_url_is_tried_again(self):
-		self._open("generate_txt", "running")
+		self._open("generate_fvu", "running")
 		with patch.object(_FakeAPI, "get", return_value=_response(503)):
-			self.use_api(_job("succeeded", output_url=SIGNED_URL.format("s.txt")))
+			self.use_api(_job("succeeded", output_url=SIGNED_URL.format("o.zip")))
 			self._poll()
 		self.assertTrue(self.doc.get_open_job())
 
 	def test_a_result_that_cannot_be_saved_closes_the_job(self):
-		self._open("generate_txt", "running")
-		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("gone.txt")))
+		self._open("generate_fvu", "running")
+		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("gone.zip")))
 		with patch.object(frappe, "log_error"):
 			self._poll()
 		self.assertEqual(self.doc.filing_status, "Failed")
@@ -1297,10 +1293,10 @@ class TestPolling(_ReturnTestCase):
 		self.assertNotIn("secret-signature", self.doc.filing_actions[-1].message)
 
 	def test_a_job_closed_meanwhile_is_left_alone(self):
-		self._open("generate_txt", "running")
+		self._open("generate_fvu", "running")
 		filing.apply_job(self.doc.name, None, {"job_id": "b" * 32, "status": "failed"})
 		self.doc.reload()
-		self.assertEqual(self.doc.filing_status, "Generating TXT")
+		self.assertEqual(self.doc.filing_status, "Generating FVU")
 
 
 class TestUnsupportedReturns(IntegrationTestCase):
@@ -1319,7 +1315,7 @@ class TestUnsupportedReturns(IntegrationTestCase):
 		doc = _supported_return(docstatus=0, name="TDS-RET-X")
 		doc.quarter = "Q4"
 		with patch.object(frappe, "get_doc", return_value=doc), patch.object(filing, "TDSClient") as client:
-			for step in ("validate", "generate_txt", "generate_fvu"):
+			for step in ("validate", "generate_fvu"):
 				self.assertRaisesRegex(frappe.ValidationError, "Q4", filing.enqueue_step, doc.name, step)
 			self.assertRaisesRegex(frappe.ValidationError, "Q4", filing.skip_validation, doc.name, "why")
 			self.assertRaisesRegex(frappe.ValidationError, "Q4", efile.start, doc.name, "password")
@@ -1795,7 +1791,7 @@ class TestMockMode(_ReturnTestCase):
 		api = self.use_api()
 		self.doc.request_csi_otp("9876543210", "CSI for the Q2 TDS return")
 		self.assertTrue(self.doc.submit_csi_otp("123456")["csi_file"])
-		for step in ("validate", "generate_txt", "generate_fvu"):
+		for step in ("validate", "generate_fvu"):
 			self._run(step)
 			self._poll()
 			self.assertEqual(self.doc.filing_status, filing.STEP_SPECS[step]["done"])

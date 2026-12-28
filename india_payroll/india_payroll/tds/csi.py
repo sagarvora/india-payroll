@@ -1,7 +1,7 @@
 """Challan helpers for TDS filing.
 
-The CSI (Challan Status Inquiry) file is required alongside the TXT to generate
-the FVU. It comes from the e-filing portal in two steps, verified with an OTP that
+The CSI (Challan Status Inquiry) file is required alongside the statement to
+generate the FVU. It comes from the e-filing portal in two steps, verified with an OTP that
 the portal sends to a mobile number:
 
     POST /csi/requests              -> request_id, OTP sent

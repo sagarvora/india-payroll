@@ -408,12 +408,6 @@ class TDSReturn(Document):
 		return skip_validation(self.name, reason)
 
 	@frappe.whitelist()
-	def generate_txt(self) -> str:
-		from india_payroll.india_payroll.tds.filing import enqueue_step
-
-		return enqueue_step(self.name, "generate_txt")
-
-	@frappe.whitelist()
 	def generate_fvu(self) -> str:
 		from india_payroll.india_payroll.tds.filing import enqueue_step
 

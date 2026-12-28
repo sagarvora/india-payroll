@@ -181,9 +181,8 @@ function add_filing_buttons(frm) {
 	const run = (method) => () => frm.call(method).then(() => frm.reload_doc());
 
 	step(__("1. Validate"), run("validate_return"));
-	step(__("2. Generate TXT"), run("generate_txt"));
-	step(__("3. Generate FVU"), run("generate_fvu"));
-	step(__("4. E-File"), () => e_file(frm));
+	step(__("2. Generate FVU"), run("generate_fvu"));
+	step(__("3. E-File"), () => e_file(frm));
 }
 
 // The portal sends an OTP before it gives the CSI file, so the download runs in two
@@ -788,7 +787,7 @@ function prompt_skip_validation(frm) {
 			frm.call("skip_validation", { reason: values.reason }).then(() => {
 				frm.reload_doc();
 				frappe.show_alert({
-					message: __("Validation skipped. You can now generate the TXT."),
+					message: __("Validation skipped. You can now generate the FVU."),
 					indicator: "orange",
 				});
 			});

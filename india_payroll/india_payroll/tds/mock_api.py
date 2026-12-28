@@ -15,7 +15,7 @@ MOCK_SCHEME = "mock://"
 MOCK_TOKEN_NUMBER = "000000000000001"
 MOCK_ACKNOWLEDGEMENT_NUMBER = "000000000000002"
 
-UPLOADS = {"txt": ("json",), "defaults-check": ("json",), "fvu": ("txt", "csi")}
+UPLOADS = {"defaults-check": ("json",), "fvu": ("json", "txt", "csi")}
 METHODS = ["aadhaar_otp", "bank_evc"]
 
 
@@ -129,9 +129,10 @@ def mock_file(url: str) -> bytes:
 		return json.dumps({"summary": {"total": 0}, "lines": [], "not_assessed": []}).encode()
 	if name == "fvu":
 		buffer = io.BytesIO()
-		# Only the .fvu member: a placeholder Form 27A would be an invalid PDF, and
+		# Without a Form 27A: a placeholder Form 27A would be an invalid PDF, and
 		# Frappe parses PDF attachments to build a preview.
 		with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+			zf.writestr("MOCK.txt", "MOCK-TXT-FILE\n")
 			zf.writestr("MOCK.fvu", "MOCK-FVU-FILE\n")
 		return buffer.getvalue()
 	if name == "receipt":
@@ -141,4 +142,4 @@ def mock_file(url: str) -> bytes:
 		writer.add_blank_page(width=595, height=842)
 		writer.write(buffer)
 		return buffer.getvalue()
-	return b"MOCK-TXT-FILE\n"
+	raise ValueError(f"No canned file for {url}")

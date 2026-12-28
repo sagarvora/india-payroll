@@ -31,7 +31,7 @@ CONVERSION_EVENT = "site_converted"
 CONVERSION_WINDOW_DAYS = 14
 
 FIXED_VOCABULARIES = {
-	"step": {"validate", "generate_txt", "generate_fvu", "e_file"},
+	"step": {"validate", "generate_fvu", "e_file"},
 	"outcome": {"succeeded", "failed", "timed_out", "stalled"},
 	"quarter": {"Q1", "Q2", "Q3", "Q4"},
 	"return_type": {"Original", "Revised"},

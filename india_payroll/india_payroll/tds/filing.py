@@ -1,12 +1,12 @@
 """Orchestration for the Form 138 filing pipeline (Form 24Q before TY 2026-27).
 
-The first three steps are separate, user-triggered background jobs. Each submits an
+The first two steps are separate, user-triggered background jobs. Each submits an
 async job to the TDS API and records it in the return's filing log. A scheduled poller
 (`poll_open_jobs`) advances open jobs: on completion it stores the resulting file and
 moves the return to the next status. After e-filing it also collects the token number and
 the receipt, which the portal has only some minutes later.
 
-    validate -> generate_txt -> generate_fvu -> e_file
+    validate -> generate_fvu -> e_file
 
 Every step has the same contract: POST creates a job and returns signed upload URLs, the
 payload is PUT to those URLs (which is what triggers processing), and GET reads the job
@@ -69,12 +69,6 @@ STEP_SPECS = {
 		"done": "Validated",
 		"path": "defaults-check/jobs",
 	},
-	"generate_txt": {
-		"label": "Generate TXT",
-		"in_progress": "Generating TXT",
-		"done": "TXT Generated",
-		"path": "txt/jobs",
-	},
 	"generate_fvu": {
 		"label": "Generate FVU",
 		"in_progress": "Generating FVU",
@@ -119,8 +113,9 @@ TERMINAL_ACTION_STATUSES = LOCAL_CLOSED_STATUSES | {SUCCEEDED, FAILED}
 # Set when the deductor deliberately bypasses the potential-notice check.
 SKIPPED_STATUS = "Validation Skipped"
 
-# Filing statuses from which the TXT can be generated.
-TXT_READY_STATUSES = ("Validated", SKIPPED_STATUS, "TXT Generated", "FVU Generated")
+# Filing statuses from which the FVU can be generated. "TXT Generated" is from before the
+# API made the TXT and the FVU in one job.
+FVU_READY_STATUSES = ("Validated", SKIPPED_STATUS, "TXT Generated", "FVU Generated")
 
 
 def unsupported_reason(doc) -> str | None:
@@ -202,15 +197,10 @@ def _check_precondition(doc, step: str) -> None:
 		_check_deductee_pans(doc)
 		_check_statement(doc)
 		_check_reconciliation(doc)
-	elif step == "generate_txt":
-		if doc.filing_status not in TXT_READY_STATUSES:
-			frappe.throw(
-				_("Validate the return (or explicitly skip validation) before generating the TXT file.")
-			)
-		_check_statement(doc)
 	elif step == "generate_fvu":
-		if not doc.txt_file:
-			frappe.throw(_("Generate the TXT file before generating the FVU."))
+		if not _is_validated(doc):
+			frappe.throw(_("Validate the return (or explicitly skip validation) before generating the FVU."))
+		_check_statement(doc)
 		if not doc.csi_file and doc.total_tax_deposited:
 			# The CSI download is OTP-verified, so it cannot be fetched from inside
 			# the background job — it is obtained from the return beforehand.
@@ -225,8 +215,17 @@ def _check_precondition(doc, step: str) -> None:
 			frappe.throw(_("Generate the FVU file before e-filing."))
 
 
+def _is_validated(doc) -> bool:
+	"""True when validation passed or was skipped, also if generating the FVU failed after it."""
+	if doc.filing_status in FVU_READY_STATUSES:
+		return True
+	label = STEP_SPECS["validate"]["label"]
+	rows = [row.status for row in doc.filing_actions if row.request_type == label]
+	return doc.filing_status == "Failed" and bool(rows) and rows[-1] in (SUCCEEDED, "skipped")
+
+
 def skip_validation(docname: str, reason: str) -> None:
-	"""Bypass the potential-notice check and move straight to TXT generation.
+	"""Bypass the potential-notice check and move straight to generating the FVU.
 
 	The deliberate, recorded escape hatch: it skips the advisory check only, never the
 	local pre-flight gates, and every use is stamped into the filing log.
@@ -373,21 +372,17 @@ def _upload_payloads(doc, step: str) -> dict:
 
 	Built before the job is created so a payload error does not orphan a job.
 	"""
-	if step == "generate_fvu":
-		payloads = {"txt": _read_attachment(doc.txt_file)}
-		if doc.csi_file:
-			payloads["csi"] = _read_attachment(doc.csi_file)
-		return payloads
-
-	return {"json": json.dumps(build_statement(doc, for_check=step == "validate")).encode()}
+	payloads = {"json": json.dumps(build_statement(doc, for_check=step == "validate")).encode()}
+	if step == "generate_fvu" and doc.csi_file:
+		payloads["csi"] = _read_attachment(doc.csi_file)
+	return payloads
 
 
 def _submit_step(doc, client: TDSClient, step: str) -> None:
 	spec = STEP_SPECS[step]
 	log = {"reference_doctype": doc.doctype, "reference_name": doc.name}
 	payloads = _upload_payloads(doc, step)
-	if "json" in payloads:
-		_attach(doc, "sheet_json_file", "statement.json", payloads["json"])
+	_attach(doc, "sheet_json_file", "statement.json", payloads["json"])
 
 	job = client.request("POST", spec["path"], _request_body(doc, step), **log)
 	urls = job.get("upload_urls") or {}
@@ -400,6 +395,9 @@ def _submit_step(doc, client: TDSClient, step: str) -> None:
 		client.upload(urls[name], content, **log)
 
 	doc.reload()
+	if step == "generate_fvu":
+		# Made from an older statement. If this job fails, they must not be there to file.
+		doc.db_set({"txt_file": None, "fvu_file": None, "form_27a": None})
 	start_job(doc, step, job)
 
 
@@ -644,24 +642,17 @@ def notice_messages(report: dict, statement: dict) -> list[str]:
 	return messages
 
 
-def _result_txt(doc, client: TDSClient, data: dict) -> None:
-	_attach(doc, "txt_file", f"{doc.name}.txt", client.fetch_file(data["output_url"]))
-	# The FVU and Form 27A are derived from this TXT, so they are now stale. The CSI
-	# is not — it comes from the bank's records, is independent of the TXT, and
-	# re-obtaining it means going through the OTP again.
-	for stale in ("fvu_file", "form_27a"):
-		if doc.get(stale):
-			doc.db_set(stale, None)
-
-
 def _result_fvu(doc, client: TDSClient, data: dict) -> None:
-	"""The result is a zip of the FVU, Form 27A and the FVU's own reports.
+	"""The result is a zip of the TXT, the FVU, Form 27A and the FVU's own reports.
 
-	The zip is stored verbatim; Form 27A is also extracted so it can be previewed and
-	printed on its own.
+	The zip is stored verbatim; the TXT and Form 27A are also extracted so they can be
+	previewed and printed on their own.
 	"""
 	content = client.fetch_file(data["output_url"])
 	_attach(doc, "fvu_file", f"{doc.name}-fvu.zip", content)
+
+	if txt := _extract_from_zip(content, ".txt"):
+		_attach(doc, "txt_file", f"{doc.name}.txt", txt)
 
 	form_27a = _extract_from_zip(content, ".pdf")
 	if form_27a:
@@ -759,7 +750,6 @@ def system_datetime(value: str):
 
 _HANDLE_RESULT = {
 	"validate": _result_validate,
-	"generate_txt": _result_txt,
 	"generate_fvu": _result_fvu,
 	"e_file": _result_efile,
 }

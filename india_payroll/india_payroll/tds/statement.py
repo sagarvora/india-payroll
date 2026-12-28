@@ -1,4 +1,4 @@
-"""Build the Form 138 statement that the TXT and the defaults check are made from.
+"""Build the Form 138 statement that the FVU and the defaults check are made from.
 
 The API takes the facts as named fields: the deductor, the responsible person, and each
 challan with its deductions. It works out line numbers, counts and totals itself. Codes
@@ -285,7 +285,7 @@ def previous_quarter_token(doc) -> str | None:
 def missing_details(doc) -> list[str]:
 	"""Details Form 138 cannot go without, by the labels the form shows.
 
-	The FVU would reject the statement for these only after the TXT and an OTP.
+	The FVU would reject the statement for these only after an OTP for the CSI.
 	"""
 	deductor, person = _("Deductor"), _("Responsible Person")
 	deductor_type = _code(doc.deductor_type_code)
