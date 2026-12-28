@@ -10,6 +10,10 @@ drives these calls:
     POST   /efile/jobs/{id}/verify        -> succeeded, filed
     DELETE /efile/jobs/{id}               -> cancelled
 
+If the portal does not answer the submit, the job is `verifying` for up to 10 minutes while
+the API looks for the statement in the portal's list of filed forms. The token number and
+the receipt come from that list too, some minutes after the filing.
+
 The password and the code are only ever passed on: not stored, queued or logged.
 """
 
@@ -22,6 +26,8 @@ from frappe.utils import cint, get_datetime, get_user_display_id
 from india_payroll import telemetry
 from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient
 from india_payroll.india_payroll.tds.filing import (
+	RECEIPT_PENDING,
+	RECEIPT_UNAVAILABLE,
 	STEP_SPECS,
 	SUCCEEDED,
 	UNCONFIRMED,
@@ -32,6 +38,7 @@ from india_payroll.india_payroll.tds.filing import (
 	apply_job,
 	check_supported,
 	idempotency_key,
+	poll_receipt,
 	poll_return,
 	start_job,
 	statement_fields,
@@ -49,6 +56,8 @@ VIEW_FIELDS = (
 	"masked_mobile",
 	"attempts_left",
 	"acknowledgement_number",
+	"token_number",
+	"receipt_status",
 	"error",
 )
 
@@ -147,17 +156,47 @@ def record_filing(return_name: str, token_number: str, filing_date: str) -> None
 	if not is_unconfirmed(doc):
 		frappe.throw(_("Only a filing the portal did not confirm can be recorded by hand."))
 
-	token_number = token_number.strip()
-	if not re.fullmatch(r"\d{15}", token_number):
-		frappe.throw(_("The token number has 15 digits."))
-
-	doc.token_number = token_number
+	doc.token_number = _valid_token_number(token_number)
 	doc.filing_date = get_datetime(filing_date)
+	doc.receipt_status = RECEIPT_UNAVAILABLE
 	doc.set_status(STEP_SPECS["e_file"]["done"], save=False)
 	doc.add_action(
 		STEP_SPECS["e_file"]["label"],
 		SUCCEEDED,
 		message=_("Found on the portal and recorded by {0}.").format(get_user_display_id()),
+	)
+
+
+@frappe.whitelist(methods=["POST"])
+def check_receipt(return_name: str) -> dict:
+	"""Ask for the token number and the receipt now, not at the next scheduled poll."""
+	doc = frappe.get_doc("TDS Return", return_name)
+	doc.check_permission("write")
+	poll_receipt(doc.name)
+	doc.reload()
+	return {"receipt_status": doc.receipt_status, "token_number": doc.token_number}
+
+
+@frappe.whitelist(methods=["POST"])
+def record_token_number(return_name: str, token_number: str) -> None:
+	"""Enter the token number of a filed return that the API could not get from the portal."""
+	doc = frappe.get_doc("TDS Return", return_name, for_update=True)
+	doc.check_permission("write")
+	if not needs_token_number(doc):
+		frappe.throw(_("This return does not need a token number to be entered."))
+
+	# The return may be submitted by now, and the field is read-only.
+	doc.db_set("token_number", _valid_token_number(token_number))
+	doc.add_comment("Info", _("Token number entered by {0}.").format(get_user_display_id()))
+
+
+def needs_token_number(doc) -> bool:
+	"""True when a filed return has no token number, and none will come from the API."""
+	return (
+		doc.docstatus < 2
+		and doc.filing_status in ("Filed", "Accepted")
+		and not doc.token_number
+		and doc.receipt_status != RECEIPT_PENDING
 	)
 
 
@@ -185,6 +224,13 @@ def _get_return(name: str):
 	if doc.docstatus != 0:
 		frappe.throw(_("This return has already been submitted."))
 	return doc
+
+
+def _valid_token_number(value: str) -> str:
+	value = value.strip()
+	if not re.fullmatch(r"\d{15}", value):
+		frappe.throw(_("The token number has 15 digits."))
+	return value
 
 
 def _find_open_job(doc) -> dict | None:

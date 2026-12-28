@@ -157,6 +157,11 @@ INDIA_TAX_SLABS = {
 }
 
 
+# Sandbox's fields keep their values, but filing does not use them now.
+TDS_SANDBOX_HIDDEN = "eval: false"
+TDS_CREDS_FROM_CONF = "frappe.boot.ip_tds_credentials_from_conf"
+
+
 def get_custom_fields():
 	return {
 		"Payroll Settings": [
@@ -272,14 +277,86 @@ def get_custom_fields():
 				"insert_after": "epf_establishment_code",
 				"collapsible": 1,
 				"collapsible_depends_on": "eval:doc.enable_tds_filing",
-				"description": "Prepare and e-file quarterly salary TDS returns (Form 138) from payroll data.",
+				"description": (
+					"Prepare and e-file quarterly salary TDS returns (Form 138) from payroll data. "
+					"Needs an API key in the site config, as ic_api_secret."
+				),
 			},
 			{
 				"fieldname": "enable_tds_filing",
 				"label": "Enable TDS Return Filing",
 				"fieldtype": "Check",
 				"insert_after": "india_payroll_tds_section",
-				"description": "Needs an API key in the site config, as ic_api_secret.",
+				# Blank, not left out: sites updating from Sandbox have an expression to clear.
+				"depends_on": "",
+			},
+			{
+				"fieldname": "tds_sandbox_mode",
+				"label": "Use Sandbox Test Environment",
+				"fieldtype": "Check",
+				"default": "1",
+				"insert_after": "enable_tds_filing",
+				"depends_on": TDS_SANDBOX_HIDDEN,
+				"read_only_depends_on": f"eval: {TDS_CREDS_FROM_CONF}",
+				"description": "When checked, uses Sandbox test credentials. Uncheck for live filings.",
+			},
+			{
+				"fieldname": "tds_credentials_managed_notice",
+				"fieldtype": "HTML",
+				"insert_after": "tds_sandbox_mode",
+				"depends_on": TDS_SANDBOX_HIDDEN,
+				"options": (
+					'<div class="text-muted small">'
+					"Sandbox credentials for this site are provisioned by Frappe Cloud. "
+					"Nothing to configure here."
+					"</div>"
+				),
+			},
+			{
+				"fieldname": "tds_api_key",
+				"label": "Sandbox API Key",
+				"fieldtype": "Password",
+				"insert_after": "tds_credentials_managed_notice",
+				"depends_on": TDS_SANDBOX_HIDDEN,
+				"translatable": 0,
+			},
+			{
+				"fieldname": "tds_api_secret",
+				"label": "Sandbox API Secret",
+				"fieldtype": "Password",
+				"insert_after": "tds_api_key",
+				"depends_on": TDS_SANDBOX_HIDDEN,
+			},
+			{
+				"fieldname": "tds_api_version",
+				"label": "Sandbox API Version",
+				"fieldtype": "Data",
+				"default": "1.0.0",
+				"insert_after": "tds_api_secret",
+				"depends_on": TDS_SANDBOX_HIDDEN,
+				"translatable": 0,
+			},
+			{
+				"fieldname": "india_payroll_tds_cb",
+				"fieldtype": "Column Break",
+				"insert_after": "tds_api_version",
+			},
+			{
+				"fieldname": "tds_access_token",
+				"label": "Cached Access Token",
+				"fieldtype": "Password",
+				"insert_after": "india_payroll_tds_cb",
+				"hidden": 1,
+				"read_only": 1,
+				"description": "Cached Sandbox JWT. Managed automatically; do not edit.",
+			},
+			{
+				"fieldname": "tds_token_expiry",
+				"label": "Access Token Expiry",
+				"fieldtype": "Datetime",
+				"insert_after": "tds_access_token",
+				"hidden": 1,
+				"read_only": 1,
 			},
 		],
 		"Company": [

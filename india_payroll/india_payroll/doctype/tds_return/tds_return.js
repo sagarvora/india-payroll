@@ -172,6 +172,7 @@ frappe.ui.form.on("TDS Return", {
 
 		render_api_error(frm);
 		render_validation_issues(frm);
+		show_receipt_state(frm);
 	},
 });
 
@@ -253,6 +254,12 @@ function with_attempts(message, attempts_left) {
 
 const EFILE_POLL_SECONDS = 4;
 const EFILE_MAX_POLLS = 45;
+const RECEIPT_IS_COMING = __(
+	"The token number and the receipt take some time to appear on the portal, and are added here by themselves."
+);
+const STAY_OUT_OF_PORTAL = __(
+	"Until then, do not log in to the e-filing portal with this TAN: it would stop this."
+);
 const EFILE_METHODS = {
 	aadhaar_otp: __("Send an OTP to the mobile linked with Aadhaar"),
 	bank_evc: __("Send an EVC to the mobile of the bank account"),
@@ -289,7 +296,7 @@ function prompt_efile_password(frm, args = {}) {
 				fieldname: "note",
 				fieldtype: "HTML",
 				options: `<p class="text-muted">${__(
-					"Do not log in to the e-filing portal with this TAN until the filing is done: it would end the filing. The TAN's principal contact gets a code, so have them ready."
+					"Do not log in to the e-filing portal with this TAN until the receipt is here: it would end the filing. The TAN's principal contact gets a code, so have them ready."
 				)}</p>`,
 			},
 			{
@@ -320,10 +327,7 @@ function show_efile_job(frm, job, polls = 0) {
 	} else if (job.status === "succeeded") {
 		frm.reload_doc();
 		frappe.msgprint({
-			message: __(
-				"Filed. The token number is {0}. Download the receipt from the portal and attach it here.",
-				[job.acknowledgement_number]
-			),
+			message: filed_message(job),
 			title: __("E-File Return"),
 			indicator: "green",
 		});
@@ -349,7 +353,11 @@ function show_efile_job(frm, job, polls = 0) {
 			}
 		});
 	} else if (polls < EFILE_MAX_POLLS) {
-		frappe.dom.freeze(__("Working on the e-filing portal. This can take a minute."));
+		frappe.dom.freeze(
+			job.status === "verifying"
+				? __("The return was submitted. Looking for it in the portal's filed forms.")
+				: __("Working on the e-filing portal. This can take a minute.")
+		);
 		setTimeout(() => {
 			frappe.dom.unfreeze();
 			efile_call(frm, "get_status").then((next) => show_efile_job(frm, next, polls + 1));
@@ -357,9 +365,94 @@ function show_efile_job(frm, job, polls = 0) {
 	} else {
 		frm.reload_doc();
 		frappe.msgprint(
-			__("The portal is slow. Press E-File again in a few minutes to continue.")
+			job.status === "verifying"
+				? __(
+						"The return was submitted, but the portal has not confirmed it yet. This return is updated by itself within 15 minutes. {0}",
+						[STAY_OUT_OF_PORTAL]
+				  )
+				: __("The portal is slow. Press E-File again in a few minutes to continue.")
 		);
 	}
+}
+
+function filed_message(job) {
+	const lines = [__("Filed.")];
+	if (job.acknowledgement_number) {
+		lines.push(
+			__("The portal's acknowledgement number is {0}.", [
+				frappe.utils.escape_html(job.acknowledgement_number),
+			])
+		);
+	}
+	if (job.receipt_status === "pending") {
+		lines.push(RECEIPT_IS_COMING, STAY_OUT_OF_PORTAL);
+	}
+	return lines.join(" ");
+}
+
+// The token number and the receipt come some minutes after the filing.
+function show_receipt_state(frm) {
+	if (frm.doc.docstatus === 2) return;
+
+	if (frm.doc.receipt_status === "Pending") {
+		frm.dashboard.add_comment(`${RECEIPT_IS_COMING} ${STAY_OUT_OF_PORTAL}`, "blue", true);
+		check_receipt(frm);
+	} else if (frm.doc.__onload && frm.doc.__onload.needs_token_number) {
+		frm.dashboard.add_comment(
+			__(
+				"This filed return has no token number. Find the return in the filed forms on the e-filing portal, enter its token number (RRR number) here, and attach the receipt."
+			),
+			"orange",
+			true
+		);
+		if (frm.perm[0].write) {
+			frm.add_custom_button(__("Enter Token Number"), () => prompt_token_number(frm));
+		}
+	} else if (frm.doc.receipt_status === "Unavailable" && !frm.doc.receipt_file) {
+		frm.dashboard.add_comment(
+			__(
+				"The receipt could not be fetched. Download it from the filed forms on the e-filing portal and attach it here."
+			),
+			"orange",
+			true
+		);
+	}
+}
+
+function check_receipt(frm) {
+	if (!frm.perm[0].write) return;
+
+	const { name, receipt_status, token_number } = frm.doc;
+	frappe
+		.call({
+			method: "india_payroll.india_payroll.tds.efile.check_receipt",
+			args: { return_name: name },
+		})
+		.then(({ message }) => {
+			const changed =
+				message.receipt_status !== receipt_status ||
+				(message.token_number || "") !== (token_number || "");
+			if (changed && frm.doc.name === name && !frm.is_dirty()) frm.reload_doc();
+		});
+}
+
+function prompt_token_number(frm) {
+	frappe.prompt(
+		[
+			{
+				fieldname: "token_number",
+				fieldtype: "Data",
+				label: __("Token Number"),
+				reqd: 1,
+				description: __(
+					"15 digits. The portal calls it the RRR number. It is not the acknowledgement number."
+				),
+			},
+		],
+		(values) => efile_call(frm, "record_token_number", values).then(() => frm.reload_doc()),
+		__("Enter Token Number"),
+		__("Save")
+	);
 }
 
 function efile_dialog(frm, { title, fields, label, action }) {
@@ -469,7 +562,15 @@ function prompt_unconfirmed_filing(frm) {
 					"The portal did not confirm the last attempt. Look for this return in the filed forms on the e-filing portal. If it is there, enter its details here. File again only if it is not."
 				)}</p>`,
 			},
-			{ fieldname: "token_number", fieldtype: "Data", label: __("Token Number"), reqd: 1 },
+			{
+				fieldname: "token_number",
+				fieldtype: "Data",
+				label: __("Token Number"),
+				reqd: 1,
+				description: __(
+					"15 digits. The portal calls it the RRR number. It is not the acknowledgement number."
+				),
+			},
 			{ fieldname: "filing_date", fieldtype: "Datetime", label: __("Filing Date"), reqd: 1 },
 		],
 		primary_action_label: __("It Is Filed"),

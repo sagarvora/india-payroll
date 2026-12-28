@@ -13,6 +13,7 @@ from frappe.utils import flt, getdate
 
 MOCK_SCHEME = "mock://"
 MOCK_TOKEN_NUMBER = "000000000000001"
+MOCK_ACKNOWLEDGEMENT_NUMBER = "000000000000002"
 
 UPLOADS = {"txt": ("json",), "defaults-check": ("json",), "fvu": ("txt", "csi")}
 METHODS = ["aadhaar_otp", "bank_evc"]
@@ -40,8 +41,16 @@ def mock_response(method: str, path: str, body: dict) -> dict:
 
 
 def _efile(method: str, rest: list, body: dict) -> dict:
+	# One job for each statement: there is nothing here to remember it by.
+	job_id = rest[1] if len(rest) > 1 else f"MOCK-efile-{body['tan']}-{body['quarter']}"
 	action = rest[2] if len(rest) > 2 else None
-	job = {"job_id": "MOCK-efile", "status": "ready", "available_methods": METHODS}
+	job = {"job_id": job_id, "status": "ready", "available_methods": METHODS}
+	filed = {
+		"job_id": job_id,
+		"status": "succeeded",
+		"acknowledgement_number": MOCK_ACKNOWLEDGEMENT_NUMBER,
+		"filed_at": "2026-10-31T10:00:00Z",
+	}
 	if method == "DELETE":
 		return {**job, "status": "failed", "error": {"code": "cancelled", "message": "Cancelled."}}
 	if action == "verification":
@@ -53,11 +62,13 @@ def _efile(method: str, rest: list, body: dict) -> dict:
 			"attempts_left": 5,
 		}
 	if action == "verify":
+		return {**filed, "receipt_status": "pending"}
+	if frappe.db.exists("TDS Return Action", {"job_id": job_id, "status": "succeeded"}):
 		return {
-			"job_id": "MOCK-efile",
-			"status": "succeeded",
-			"acknowledgement_number": MOCK_TOKEN_NUMBER,
-			"filed_at": "2026-10-31T10:00:00Z",
+			**filed,
+			"token_number": MOCK_TOKEN_NUMBER,
+			"receipt_status": "ready",
+			"receipt_url": f"{MOCK_SCHEME}receipt",
 		}
 	return job
 
@@ -117,5 +128,12 @@ def mock_file(url: str) -> bytes:
 		# Frappe parses PDF attachments to build a preview.
 		with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
 			zf.writestr("MOCK.fvu", "MOCK-FVU-FILE\n")
+		return buffer.getvalue()
+	if name == "receipt":
+		from pypdf import PdfWriter
+
+		writer, buffer = PdfWriter(), io.BytesIO()
+		writer.add_blank_page(width=595, height=842)
+		writer.write(buffer)
 		return buffer.getvalue()
 	return b"MOCK-TXT-FILE\n"

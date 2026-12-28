@@ -11,8 +11,10 @@ from unittest.mock import patch
 import frappe
 import requests
 from erpnext.setup.doctype.employee.test_employee import make_employee
+from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_to_date, getdate, now_datetime
+from frappe.utils.password import get_decrypted_password, set_encrypted_password
 
 from india_payroll.india_payroll.tds import (
 	api_client,
@@ -36,7 +38,7 @@ from india_payroll.india_payroll.tds.validators import (
 	validate_pan,
 	validate_tan,
 )
-from india_payroll.patches.v1_0 import remove_sandbox_tds_fields
+from india_payroll.install import get_custom_fields
 
 TAN = "MUMW03366G"
 API_KEY = "test-api-key"
@@ -295,28 +297,35 @@ class TestSettings(IntegrationTestCase):
 				self.assertRaisesRegex(frappe.ValidationError, "ic_api_secret", TDSClient)
 
 
-class TestRemoveSandboxFields(IntegrationTestCase):
-	def test_fields_and_stored_credentials_are_removed(self):
-		from frappe.utils.password import get_decrypted_password, set_encrypted_password
+class TestSandboxFields(IntegrationTestCase):
+	"""Sandbox's fields stay on Payroll Settings with their values, but out of sight."""
 
-		settings = remove_sandbox_tds_fields.DOCTYPE
-		frappe.get_doc(
-			{
-				"doctype": "Custom Field",
-				"dt": settings,
-				"fieldname": "tds_api_secret",
-				"label": "Old Secret",
-				"fieldtype": "Password",
-			}
-		).insert()
-		set_encrypted_password(settings, settings, "old-secret", "tds_api_secret")
-		frappe.db.set_single_value(settings, "enable_tds_filing", 1)
+	SETTINGS = "Payroll Settings"
+	SHOWN_BEFORE = ("tds_sandbox_mode", "tds_api_key", "tds_api_secret", "tds_api_version")
 
-		remove_sandbox_tds_fields.execute()
+	def _depends_on(self, fieldname):
+		return frappe.db.get_value("Custom Field", f"{self.SETTINGS}-{fieldname}", "depends_on")
 
-		self.assertFalse(frappe.db.exists("Custom Field", f"{settings}-tds_api_secret"))
-		self.assertIsNone(get_decrypted_password(settings, settings, "tds_api_secret", raise_exception=False))
-		self.assertEqual(frappe.db.get_single_value(settings, "enable_tds_filing"), 1)
+	def test_update_hides_the_fields_and_keeps_their_values(self):
+		before = "eval: frappe.boot.ip_tds_credentials_from_conf || (doc.tds_api_key && doc.tds_api_secret)"
+		for fieldname in ("enable_tds_filing", *self.SHOWN_BEFORE):
+			frappe.db.set_value("Custom Field", f"{self.SETTINGS}-{fieldname}", "depends_on", before)
+		set_encrypted_password(self.SETTINGS, self.SETTINGS, "old-secret", "tds_api_secret")
+		frappe.db.set_single_value(self.SETTINGS, "tds_api_version", "1.0.0")
+
+		create_custom_fields({self.SETTINGS: get_custom_fields()[self.SETTINGS]})
+
+		self.assertFalse(self._depends_on("enable_tds_filing"))
+		for fieldname in self.SHOWN_BEFORE:
+			self.assertEqual(self._depends_on(fieldname), "eval: false", fieldname)
+		self.assertEqual(get_decrypted_password(self.SETTINGS, self.SETTINGS, "tds_api_secret"), "old-secret")
+		self.assertEqual(frappe.db.get_single_value(self.SETTINGS, "tds_api_version"), "1.0.0")
+
+	def test_saving_the_settings_keeps_the_hidden_values(self):
+		set_encrypted_password(self.SETTINGS, self.SETTINGS, "old-secret", "tds_api_secret")
+		frappe.db.set_single_value(self.SETTINGS, "tds_api_secret", "*" * 10)
+		frappe.get_doc(self.SETTINGS).save()
+		self.assertEqual(get_decrypted_password(self.SETTINGS, self.SETTINGS, "tds_api_secret"), "old-secret")
 
 
 class TestCsi(_APITestCase):
@@ -956,31 +965,20 @@ class TestChallanMismatches(IntegrationTestCase):
 
 
 TOKEN_NUMBER = "770000000000001"
-RECEIPT_NUMBER = "QWERTYUI"
-
-
-def _receipt_pdf() -> bytes:
-	"""A one-page receipt with the token and receipt numbers on one row, as Protean prints them."""
-	text = f"{TOKEN_NUMBER} MOCK DEDUCTOR {RECEIPT_NUMBER}"
-	stream = f"BT /F1 10 Tf 40 800 Td ({text}) Tj ET".encode()
-	objects = [
-		b"<< /Type /Catalog /Pages 2 0 R >>",
-		b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-		b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R "
-		+ b"/Resources << /Font << /F1 5 0 R >> >> >>",
-		b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream),
-		b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-	]
-	pdf = b"%PDF-1.4\n"
-	offsets = []
-	for number, body in enumerate(objects, 1):
-		offsets.append(len(pdf))
-		pdf += b"%d 0 obj\n%s\nendobj\n" % (number, body)
-	xref = len(pdf)
-	pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
-	pdf += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
-	pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
-	return pdf
+ACKNOWLEDGEMENT_NUMBER = "123456789012345"
+FILED = {
+	"acknowledgement_number": ACKNOWLEDGEMENT_NUMBER,
+	"filed_at": "2026-10-31T10:00:00Z",
+	"receipt_status": "pending",
+}
+RECEIPT = {
+	**FILED,
+	"token_number": TOKEN_NUMBER,
+	"receipt_status": "ready",
+	"receipt_url": SIGNED_URL.format("receipt.pdf"),
+	"receipt_url_expires_at": "2026-10-31T11:00:00Z",
+}
+PDF = mock_api.mock_file("mock://receipt")
 
 
 def _zip(**files):
@@ -1148,7 +1146,7 @@ class TestFilingSteps(_ReturnTestCase):
 		self.assertEqual(api.calls[0].body["filing_type"], "regular")
 		self.assertEqual(api.uploads, {"upload-txt": b"TXT", "upload-csi": b"CSI"})
 
-		output = _zip(**{"138RQ2__fvu": "FVU", "Form27A__pdf": _receipt_pdf(), "errors__json": "[]"})
+		output = _zip(**{"138RQ2__fvu": "FVU", "Form27A__pdf": PDF, "errors__json": "[]"})
 		self.use_api(_job("succeeded", output_url=SIGNED_URL.format("o.zip")), files={"o.zip": output})
 		self._poll()
 		self.assertEqual(self.doc.filing_status, "FVU Generated")
@@ -1352,28 +1350,22 @@ class TestEFile(_ReturnTestCase):
 		self.assertEqual(api.calls[0].body, {"method": "bank_evc"})
 
 		api = self.use_api(
-			_ok(
-				{
-					"job_id": "a" * 32,
-					"status": "succeeded",
-					"acknowledgement_number": TOKEN_NUMBER,
-					"filed_at": "2026-10-31T10:00:00Z",
-				},
-				201,
-			)
+			_ok({"job_id": "a" * 32, "status": "succeeded", **FILED}, 201),
 		)
 		with patch.object(filing.telemetry, "on_filing_step_finished") as finished:
 			job = efile.verify(self.doc.name, " 918273 ")
-		self.assertEqual(job["acknowledgement_number"], TOKEN_NUMBER)
+		self.assertEqual(job["acknowledgement_number"], ACKNOWLEDGEMENT_NUMBER)
+		self.assertEqual(job["receipt_status"], "pending")
 		self.assertEqual(api.calls[0].path, f"efile/jobs/{'a' * 32}/verify")
 		self.assertEqual(api.calls[0].body, {"code": "918273"})
 		finished.assert_called_once()
 
 		self.doc.reload()
 		self.assertEqual(self.doc.filing_status, "Filed")
-		self.assertEqual(self.doc.token_number, TOKEN_NUMBER)
+		self.assertIsNone(self.doc.token_number, "the acknowledgement number is not the token number")
+		self.assertIn(ACKNOWLEDGEMENT_NUMBER, self.doc.filing_actions[-1].message)
+		self.assertEqual(self.doc.receipt_status, "Pending")
 		self.assertEqual(self.doc.filing_date, filing.system_datetime("2026-10-31T10:00:00Z"))
-		self.assertIsNone(self.doc.acknowledgement_number, "it is only on the receipt")
 		self.assertIsNone(self.doc.get_open_job())
 		self.doc.submit()
 
@@ -1444,7 +1436,7 @@ class TestEFile(_ReturnTestCase):
 
 	def test_a_lost_answer_reads_the_job_and_never_submits_twice(self):
 		self._awaiting_code()
-		succeeded = _job("succeeded", acknowledgement_number=TOKEN_NUMBER, filed_at="2026-10-31T10:00:00Z")
+		succeeded = _job("succeeded", **FILED)
 		for lost in (
 			requests.ReadTimeout("timed out"),
 			_refused(409, "verify_in_progress", "Still running."),
@@ -1460,9 +1452,23 @@ class TestEFile(_ReturnTestCase):
 
 	def test_the_scheduled_poll_finishes_a_filing_too(self):
 		self._awaiting_code()
-		self.use_api(_job("succeeded", acknowledgement_number=TOKEN_NUMBER, filed_at="2026-10-31T10:00:00Z"))
+		self.use_api(_job("succeeded", **FILED))
 		self._poll()
-		self.assertEqual((self.doc.filing_status, self.doc.token_number), ("Filed", TOKEN_NUMBER))
+		self.assertEqual((self.doc.filing_status, self.doc.receipt_status), ("Filed", "Pending"))
+
+	def test_a_submit_the_portal_did_not_answer_stays_open_while_it_is_looked_for(self):
+		self._awaiting_code()
+		self.use_api(_job("verifying"))
+		self.assertEqual(efile.verify(self.doc.name, "918273"), {"status": "verifying"})
+		self.use_api(_job("verifying"))
+		self._poll()
+		self.assertEqual(
+			(self.doc.filing_status, self.doc.filing_actions[-1].status), ("Filing", "verifying")
+		)
+
+		self.use_api(_job("succeeded", **FILED))
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Filed")
 
 	def test_unconfirmed_submit_is_not_filed_again_by_itself(self):
 		self._awaiting_code()
@@ -1535,25 +1541,146 @@ class TestEFile(_ReturnTestCase):
 				(efile.verify, ("1",)),
 				(efile.cancel, ()),
 				(efile.record_filing, (TOKEN_NUMBER, "2026-10-31")),
+				(efile.check_receipt, ()),
+				(efile.record_token_number, (TOKEN_NUMBER,)),
 			):
 				self.assertRaises(frappe.PermissionError, call, self.doc.name, *args)
 
 
 class TestReceipt(_ReturnTestCase):
-	def test_receipt_number_is_read_from_the_token_row(self):
-		pdf = _receipt_pdf()
-		self.assertEqual(filing.receipt_number_from_pdf(pdf, TOKEN_NUMBER), RECEIPT_NUMBER)
-		self.assertIsNone(filing.receipt_number_from_pdf(pdf, "999999999999999"))
-		self.assertIsNone(filing.receipt_number_from_pdf(pdf, None))
-		self.assertIsNone(filing.receipt_number_from_pdf(b"not a pdf", TOKEN_NUMBER))
+	"""The token number and the receipt come some minutes after the filing."""
 
-	def test_receipt_attached_after_submit_fills_the_number(self):
-		self.doc.db_set({"filing_status": "Filed", "token_number": TOKEN_NUMBER})
+	def _file(self, **data):
+		self._open("e_file", "awaiting_code")
+		api = self.use_api(_job("succeeded", **(data or FILED)), files={"receipt.pdf": PDF})
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Filed")
+		return api
+
+	def _poll_receipt(self, *answers, files=None):
+		api = self.use_api(*answers, files={"receipt.pdf": PDF} if files is None else files)
+		filing.poll_open_jobs()
+		self.doc.reload()
+		return api
+
+	def _state(self):
+		return self.doc.receipt_status, self.doc.token_number, bool(self.doc.receipt_file)
+
+	def test_receipt_arrives_after_the_return_is_submitted(self):
+		self._file()
 		self.doc.submit()
-		saved = filing.save_file("receipt.pdf", _receipt_pdf(), "TDS Return", self.doc.name, is_private=1)
+		self._poll_receipt(_job("succeeded", **FILED))
+		self.assertEqual(self._state(), ("Pending", None, False))
+
+		self._poll_receipt(_job("succeeded", **FILED, token_number=TOKEN_NUMBER))
+		self.assertEqual(self._state(), ("Pending", TOKEN_NUMBER, False))
+
+		api = self._poll_receipt(_job("succeeded", **RECEIPT))
+		self.assertEqual(api.calls[0].path, f"efile/jobs/{'a' * 32}")
+		self.assertEqual(self._state(), ("Received", TOKEN_NUMBER, True))
+		self.assertEqual(self._attachment("receipt_file"), PDF)
+		self.assertEqual(self.doc.docstatus, 1)
+
+		self.assertEqual(self._poll_receipt().calls, [], "nothing more to ask for")
+
+	def test_receipt_that_is_there_at_once(self):
+		self._file(**RECEIPT)
+		self.assertEqual(self._state(), ("Received", TOKEN_NUMBER, True))
+
+	def test_pending_has_no_limit_while_the_api_says_so(self):
+		self._file()
+		self.doc.db_set("filing_date", add_to_date(now_datetime(), days=-3))
+		self._poll_receipt(_job("succeeded", **FILED))
+		self.assertEqual(self._state(), ("Pending", None, False))
+
+	def test_a_failed_download_does_not_lose_the_token(self):
+		self._file()
+		with patch.object(_FakeAPI, "get", return_value=_response(503)):
+			self._poll_receipt(_job("succeeded", **RECEIPT))
+		self.assertEqual(self._state(), ("Pending", TOKEN_NUMBER, False))
+
+		with patch.object(frappe, "log_error") as log_error:
+			self._poll_receipt(_job("succeeded", **RECEIPT), files={})
+		log_error.assert_called_once()
+		self.assertEqual(self._state(), ("Unavailable", TOKEN_NUMBER, False))
+
+	def test_a_receipt_that_cannot_be_attached_does_not_lose_the_token(self):
+		self._file()
+		with (
+			patch.object(filing, "save_file", side_effect=frappe.ValidationError("bad PDF")),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			self._poll_receipt(_job("succeeded", **RECEIPT))
+		log_error.assert_called_once()
+		self.assertEqual(self._state(), ("Unavailable", TOKEN_NUMBER, False))
+
+	def test_an_expired_receipt_still_gives_the_token(self):
+		self._file()
+		expired = {k: v for k, v in RECEIPT.items() if not k.startswith("receipt_url")}
+		self._poll_receipt(_job("succeeded", **expired, receipt_expired=True))
+		self.assertEqual(self._state(), ("Unavailable", TOKEN_NUMBER, False))
+
+	def test_a_receipt_attached_by_hand_is_kept(self):
+		self._file()
+		saved = filing.save_file("mine.pdf", PDF, "TDS Return", self.doc.name, is_private=1)
 		self.doc.receipt_file = saved.file_url
 		self.doc.save()
-		self.assertEqual(self.doc.acknowledgement_number, RECEIPT_NUMBER)
+		self._poll_receipt(_job("succeeded", **RECEIPT))
+		self.assertEqual(self._state(), ("Received", TOKEN_NUMBER, True))
+		self.assertEqual(self.doc.receipt_file, saved.file_url)
+
+	def test_unavailable_lets_the_token_be_entered(self):
+		self._file()
+		self.assertFalse(efile.needs_token_number(self.doc))
+		self.assertRaises(frappe.ValidationError, efile.record_token_number, self.doc.name, TOKEN_NUMBER)
+		self.doc.submit()
+
+		self._poll_receipt(_job("succeeded", **{**FILED, "receipt_status": "unavailable"}))
+		self.assertEqual(self._state(), ("Unavailable", None, False))
+		self.assertTrue(efile.needs_token_number(self.doc))
+
+		self.assertRaises(frappe.ValidationError, efile.record_token_number, self.doc.name, "123")
+		efile.record_token_number(self.doc.name, f" {TOKEN_NUMBER} ")
+		self.doc.reload()
+		self.assertEqual(self._state(), ("Unavailable", TOKEN_NUMBER, False))
+		self.assertFalse(efile.needs_token_number(self.doc))
+
+	def test_unavailable_with_a_token_keeps_it(self):
+		self._file()
+		self._poll_receipt(
+			_job("succeeded", **{**FILED, "receipt_status": "unavailable"}, token_number=TOKEN_NUMBER)
+		)
+		self.assertEqual(self._state(), ("Unavailable", TOKEN_NUMBER, False))
+
+	def test_an_api_that_does_not_answer_is_asked_for_a_day(self):
+		self._file()
+		self.doc.db_set("filing_date", now_datetime())
+		self._poll_receipt(*[_response(503)] * 3)
+		self.assertEqual(self.doc.receipt_status, "Pending")
+
+		self.doc.db_set("filing_date", add_to_date(now_datetime(), hours=-25))
+		self._poll_receipt(*[_response(503)] * 3)
+		self.assertEqual(self.doc.receipt_status, "Unavailable")
+
+	def test_a_job_the_api_no_longer_has_ends_the_wait(self):
+		self._file()
+		self.doc.db_set("filing_date", now_datetime())
+		self._poll_receipt(_refused(404, "not_found", "No such job."))
+		self.assertEqual(self.doc.receipt_status, "Unavailable")
+
+	def test_the_form_asks_too(self):
+		self._file()
+		self.use_api(_job("succeeded", **RECEIPT), files={"receipt.pdf": PDF})
+		self.assertEqual(
+			efile.check_receipt(self.doc.name), {"receipt_status": "Received", "token_number": TOKEN_NUMBER}
+		)
+
+	def test_the_receipt_is_not_read_for_the_old_number(self):
+		self.assertTrue(frappe.get_meta("TDS Return").get_field("acknowledgement_number").hidden)
+		self.doc.db_set("acknowledgement_number", "OLDVALUE")
+		self._file(**RECEIPT)
+		self.doc.submit()
+		self.assertEqual(self.doc.reload().acknowledgement_number, "OLDVALUE")
 
 	def test_next_quarter_quotes_the_token_number(self):
 		self.assertIsNone(
@@ -1641,8 +1768,12 @@ class TestMockMode(_ReturnTestCase):
 		self.assertEqual(efile.send_code(self.doc.name, "aadhaar_otp")["status"], "awaiting_code")
 		efile.verify(self.doc.name, "123456")
 		self.doc.reload()
-		self.assertEqual(self.doc.filing_status, "Filed")
+		self.assertEqual((self.doc.filing_status, self.doc.receipt_status), ("Filed", "Pending"))
+
+		filing.poll_receipt(self.doc.name)
+		self.doc.reload()
 		self.assertEqual(self.doc.token_number, mock_api.MOCK_TOKEN_NUMBER)
+		self.assertTrue(self.doc.receipt_file)
 		self.assertEqual(api.calls, [])
 
 	def test_mock_traces_mirrors_recorded_challans(self):

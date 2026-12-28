@@ -88,6 +88,7 @@
   "acknowledgement_number",
   "column_break_ack",
   "filing_date",
+  "receipt_status",
   "receipt_file",
   "actions_section",
   "filing_actions",
@@ -340,23 +341,23 @@
    "label": "Acknowledgement"
   },
   {
-   "description": "15-digit token number of the filed return. The next quarter's return quotes it.",
+   "description": "15-digit token number of the filed return. It comes from the portal some minutes after the filing. TDS certificates and the next quarter's return quote it.",
    "fieldname": "token_number",
    "fieldtype": "Data",
    "label": "Token Number",
    "read_only": 1
   },
   {
-   "allow_on_submit": 1,
-   "description": "8-character receipt number printed on the receipt, quoted on TDS certificates. Read from the receipt when it is attached.",
+   "description": "8-character receipt number printed on the receipt, quoted on TDS certificates.",
    "fieldname": "acknowledgement_number",
    "fieldtype": "Data",
+   "hidden": 1,
    "label": "Provisional Receipt Number",
-   "read_only_depends_on": "eval:!['Filed', 'Accepted'].includes(doc.filing_status)"
+   "read_only": 1
   },
   {
    "allow_on_submit": 1,
-   "description": "Download the receipt from the e-filing portal and attach it here.",
+   "description": "Added when the portal has it. If it does not come, download it from the e-filing portal and attach it here.",
    "fieldname": "receipt_file",
    "fieldtype": "Attach",
    "label": "Provisional Receipt",
@@ -370,6 +371,15 @@
    "fieldname": "filing_date",
    "fieldtype": "Datetime",
    "label": "Filing Date",
+   "read_only": 1
+  },
+  {
+   "depends_on": "receipt_status",
+   "fieldname": "receipt_status",
+   "fieldtype": "Select",
+   "label": "Receipt Status",
+   "no_copy": 1,
+   "options": "\nPending\nReceived\nUnavailable",
    "read_only": 1
   },
   {
@@ -624,7 +634,7 @@
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-24 12:00:00.000000",
+ "modified": "2026-12-28 12:00:00.000000",
  "module": "India Payroll",
  "name": "TDS Return",
  "naming_rule": "Expression",

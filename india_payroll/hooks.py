@@ -64,6 +64,11 @@ doctype_list_js = {"Salary Structure Assignment": "public/js/salary_structure_as
 # include app icons in desk
 # app_include_icons = "india_payroll/public/icons.svg"
 
+# Boot
+# ----
+
+boot_session = "india_payroll.boot.set_bootinfo"
+
 # Home Pages
 # ----------
 
@@ -193,8 +198,10 @@ doc_events = {
 	},
 	"Payroll Settings": {
 		"validate": [
+			"india_payroll.india_payroll.tds.settings.clear_token_cache_on_change",
 			"india_payroll.india_payroll.company_settings.validate_company_payroll_settings",
 			"india_payroll.india_payroll.tds.settings.validate_tds_filing_settings",
+			"india_payroll.india_payroll.tds.settings.clear_token_cache_on_change",
 		],
 		"on_update": "india_payroll.telemetry.on_payroll_settings_update",
 	},

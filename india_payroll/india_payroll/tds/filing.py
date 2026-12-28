@@ -3,7 +3,8 @@
 The first three steps are separate, user-triggered background jobs. Each submits an
 async job to the TDS API and records it in the return's filing log. A scheduled poller
 (`poll_open_jobs`) advances open jobs: on completion it stores the resulting file and
-moves the return to the next status.
+moves the return to the next status. After e-filing it also collects the token number and
+the receipt, which the portal has only some minutes later.
 
     validate -> generate_txt -> generate_fvu -> e_file
 
@@ -96,6 +97,16 @@ FAILED = "failed"
 
 # The portal did not answer the submit, so the statement may or may not be filed.
 UNCONFIRMED = "unconfirmed"
+
+# `receipt_status` on the return. The API reads the token number and the receipt from the
+# portal's list of filed forms, so they come after the filing itself.
+RECEIPT_PENDING = "Pending"
+RECEIPT_RECEIVED = "Received"
+RECEIPT_UNAVAILABLE = "Unavailable"
+
+# How long to go on asking when the API gives no answer. While it answers that the receipt
+# is pending there is no limit here: it ends that by itself.
+MAX_RECEIPT_AGE_HOURS = 24
 
 # The API's error code for a job it does not have.
 JOB_UNKNOWN = "not_found"
@@ -401,15 +412,20 @@ def start_job(doc, step: str, job: dict) -> None:
 
 
 def poll_open_jobs() -> None:
-	"""Scheduled: advance every TDS Return that has an open job."""
-	names = frappe.get_all(
+	"""Scheduled: advance every TDS Return that has an open job or waits for its receipt."""
+	open_jobs = frappe.get_all(
 		"TDS Return",
 		filters={"docstatus": 0, "filing_status": ["in", IN_PROGRESS_STATUSES]},
 		pluck="name",
 	)
-	for name in names:
+	awaiting_receipt = frappe.get_all(
+		"TDS Return",
+		filters={"docstatus": ["<", 2], "receipt_status": RECEIPT_PENDING},
+		pluck="name",
+	)
+	for poll, name in [(poll_return, n) for n in open_jobs] + [(poll_receipt, n) for n in awaiting_receipt]:
 		try:
-			poll_return(name)
+			poll(name)
 			frappe.db.commit()  # nosemgrep: commit each return so one item's failure and rollback doesn't discard earlier iterations' progress
 		except Exception:
 			frappe.db.rollback()
@@ -478,7 +494,7 @@ def _succeed(doc, client: TDSClient, job: dict, data: dict) -> None:
 	step, spec = job["step"], STEP_SPECS[job["step"]]
 	frappe.db.savepoint("tds_job_result")
 	try:
-		_HANDLE_RESULT[step](doc, client, data)
+		message = _HANDLE_RESULT[step](doc, client, data)
 	except Exception as e:
 		frappe.db.rollback(save_point="tds_job_result")
 		doc.reload()
@@ -494,10 +510,12 @@ def _succeed(doc, client: TDSClient, job: dict, data: dict) -> None:
 		_stop_unfinished_job(doc, job, FAILED, message, "failed")
 		return
 
-	_update_action(doc, job["row"], SUCCEEDED)
+	_update_action(doc, job["row"], SUCCEEDED, message)
 	doc.set_status(spec["done"], save=False)
 	doc.save(ignore_permissions=True)
 	telemetry.on_filing_step_finished(doc, step, "succeeded")
+	if step == "e_file":
+		apply_receipt(doc, client, data)
 
 
 def _give_up_if_old(doc, job: dict, status: str) -> bool:
@@ -650,36 +668,93 @@ def _result_fvu(doc, client: TDSClient, data: dict) -> None:
 		_attach(doc, "form_27a", f"{doc.name}-27A.pdf", form_27a)
 
 
-def _result_efile(doc, client: TDSClient, data: dict) -> None:
-	"""The portal's acknowledgement number is the statement's 15-digit token number."""
-	doc.token_number = data["acknowledgement_number"]
+def _result_efile(doc, client: TDSClient, data: dict) -> str | None:
+	"""The return is filed. Its token number and receipt are read separately: see `apply_receipt`."""
 	doc.filing_date = system_datetime(data["filed_at"])
+	doc.receipt_status = RECEIPT_PENDING
+	if number := data.get("acknowledgement_number"):
+		# The portal's own number, which also has 15 digits. It is not the token number.
+		return _("Filed. The portal's acknowledgement number is {0}.").format(number)
+
+
+# ------------------------------------------------------------------ receipt
+def poll_receipt(docname: str) -> None:
+	"""Ask for the token number and the receipt of a filed return, which may be submitted by now."""
+	doc = frappe.get_doc("TDS Return", docname)
+	if doc.receipt_status != RECEIPT_PENDING:
+		return
+
+	job_id = _filed_job_id(doc)
+	if not job_id:
+		doc.db_set("receipt_status", RECEIPT_UNAVAILABLE)
+		return
+
+	try:
+		client = TDSClient()
+		data = client.request(
+			"GET",
+			f"{STEP_SPECS['e_file']['path']}/{quote(job_id, safe='')}",
+			reference_doctype=doc.doctype,
+			reference_name=doc.name,
+		)
+	except frappe.ValidationError as e:
+		frappe.clear_last_message()
+		waited = time_diff_in_seconds(now_datetime(), get_datetime(doc.filing_date))
+		if getattr(e, "code", None) == JOB_UNKNOWN or waited > MAX_RECEIPT_AGE_HOURS * 3600:
+			doc.db_set("receipt_status", RECEIPT_UNAVAILABLE)
+		return
+
+	apply_receipt(frappe.get_doc("TDS Return", docname, for_update=True), client, data)
+
+
+def apply_receipt(doc, client: TDSClient, data: dict) -> None:
+	"""Save what the portal has given so far. Uses db_set: these fields are read-only after submit."""
+	if doc.receipt_status != RECEIPT_PENDING:
+		return
+
+	# First, so that a receipt that fails to download cannot lose it.
+	if (token_number := data.get("token_number")) and not doc.token_number:
+		doc.db_set("token_number", token_number)
+
+	if data.get("receipt_status") == "pending":
+		return
+	if not doc.receipt_file and (url := data.get("receipt_url")):
+		try:
+			_attach_receipt(doc, client.fetch_file(url))
+		except Exception as e:
+			frappe.clear_last_message()
+			if isinstance(e, TDSAPIError) and e.temporary:
+				# The next read of the job gives a fresh download URL.
+				return
+			frappe.log_error(title=f"TDS receipt could not be saved for {doc.name}")
+	doc.db_set("receipt_status", RECEIPT_RECEIVED if doc.receipt_file else RECEIPT_UNAVAILABLE)
+
+
+def _attach_receipt(doc, content: bytes) -> None:
+	frappe.db.savepoint("tds_receipt")
+	try:
+		_attach(doc, "receipt_file", f"{doc.name}-receipt.pdf", content)
+	except Exception:
+		frappe.db.rollback(save_point="tds_receipt")
+		doc.receipt_file = None
+		raise
+
+
+def _filed_job_id(doc) -> str | None:
+	label = STEP_SPECS["e_file"]["label"]
+	return next(
+		(
+			row.job_id
+			for row in reversed(doc.filing_actions)
+			if row.request_type == label and row.status == SUCCEEDED and row.job_id
+		),
+		None,
+	)
 
 
 def system_datetime(value: str):
 	"""The API's UTC time on this site's clock, without a zone, as Datetime fields store it."""
 	return convert_utc_to_system_timezone(datetime.fromisoformat(value)).replace(tzinfo=None)
-
-
-RECEIPT_NUMBER = re.compile(r"^[A-Z0-9]{8}$")
-
-
-def receipt_number_from_pdf(content: bytes, token_number: str | None) -> str | None:
-	"""The receipt number closes the row that opens with the token number."""
-	from pypdf import PdfReader
-
-	if not token_number:
-		return None
-	try:
-		text = PdfReader(io.BytesIO(content)).pages[0].extract_text()
-	except Exception:
-		return None
-
-	for line in text.splitlines():
-		parts = line.split()
-		if len(parts) > 1 and parts[0] == token_number and RECEIPT_NUMBER.match(parts[-1]):
-			return parts[-1]
-	return None
 
 
 _HANDLE_RESULT = {

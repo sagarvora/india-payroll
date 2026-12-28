@@ -77,6 +77,7 @@ class TDSReturn(Document):
 		previous_receipt_number: DF.Data | None
 		quarter: DF.Literal["Q1", "Q2", "Q3", "Q4"]
 		receipt_file: DF.Attach | None
+		receipt_status: DF.Literal["", "Pending", "Received", "Unavailable"]
 		responsible_person_designation: DF.Data | None
 		responsible_person_name: DF.Data | None
 		responsible_person_pan: DF.Data | None
@@ -93,19 +94,19 @@ class TDSReturn(Document):
 
 	def onload(self) -> None:
 		from india_payroll.india_payroll.tds.api_client import get_last_failed_request
-		from india_payroll.india_payroll.tds.efile import is_unconfirmed
+		from india_payroll.india_payroll.tds.efile import is_unconfirmed, needs_token_number
 		from india_payroll.india_payroll.tds.filing import unsupported_reason
 
 		self.set_onload("api_error", get_last_failed_request(self.doctype, self.name))
 		self.set_onload("unsupported_reason", unsupported_reason(self))
 		self.set_onload("filing_unconfirmed", is_unconfirmed(self))
+		self.set_onload("needs_token_number", needs_token_number(self))
 
 	def validate(self) -> None:
 		self.set_missing_deductor_values()
 		self.pull_address_and_contact()
 		self.validate_identity()
 		self.set_previous_receipt_number()
-		self.set_receipt_number()
 		self.validate_deductees()
 		self.calculate_totals()
 		if not self.filing_status:
@@ -162,9 +163,6 @@ class TDSReturn(Document):
 				)
 			)
 
-	def before_update_after_submit(self) -> None:
-		self.set_receipt_number()
-
 	def set_previous_receipt_number(self) -> None:
 		from india_payroll.india_payroll.tds.statement import previous_quarter_token
 
@@ -172,15 +170,6 @@ class TDSReturn(Document):
 			return
 		if not self.previous_receipt_number:
 			self.previous_receipt_number = previous_quarter_token(self)
-
-	def set_receipt_number(self) -> None:
-		"""Read the receipt number off the receipt, which is downloaded from the portal by hand."""
-		from india_payroll.india_payroll.tds.filing import _read_attachment, receipt_number_from_pdf
-
-		if self.receipt_file and not self.acknowledgement_number:
-			self.acknowledgement_number = receipt_number_from_pdf(
-				_read_attachment(self.receipt_file), self.token_number
-			)
 
 	def validate_deductees(self) -> None:
 		invalid = []

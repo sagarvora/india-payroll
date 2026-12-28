@@ -13,6 +13,7 @@ hand as well.
 """
 
 import re
+from datetime import datetime, timedelta, timezone
 
 import frappe
 from frappe import _
@@ -21,6 +22,13 @@ from frappe.utils import flt, getdate
 from india_payroll.india_payroll.doctype.tds_challan.tds_challan import get_challans_for_period
 
 CSI_REASON_MIN_LENGTH = 20
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _epoch_ms(value) -> int:
+	"""Midnight IST of the given date. Only Sandbox's client uses it."""
+	day = getdate(value)
+	return int(datetime(day.year, day.month, day.day, tzinfo=IST).timestamp() * 1000)
 
 
 def get_csi_date_range(company: str, financial_year: str, quarter: str) -> tuple:
