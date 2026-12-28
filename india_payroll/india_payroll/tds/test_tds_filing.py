@@ -415,21 +415,24 @@ TRACES_CHALLAN = {
 class TestTracesChallans(_APITestCase):
 	def setUp(self):
 		super().setUp()
-		challans.keep_traces_password(TAN, "traces-password")
-		self.addCleanup(challans.forget_traces_password, TAN)
+		self.keep_session("S1")
+
+	def keep_session(self, session_id):
+		self.use_api(_ok({"session_id": session_id, "status": "ready"}, 201))
+		challans.open_traces_session(TDSClient(), TAN, "traces-password")
+		self.addCleanup(challans.forget_traces_session, TAN)
 
 	def _lookup(self):
 		return challans.fetch_challan(TDSClient(), TAN, "510016", "5445", "2026-10-07")
 
-	def test_lookup_sends_padded_particulars_and_the_password(self):
+	def test_lookup_sends_padded_particulars_and_the_session(self):
 		api = self.use_api(_ok({"challan": TRACES_CHALLAN}, 201))
 		self.assertEqual(self._lookup(), TRACES_CHALLAN)
 		self.assertEqual(api.calls[0].path, "challans/lookup")
 		self.assertEqual(
 			api.calls[0].body,
 			{
-				"tan": TAN,
-				"password": "traces-password",
+				"session_id": "S1",
 				"bsr_code": "0510016",
 				"challan_serial": "05445",
 				"deposit_date": "2026-10-07",
@@ -447,22 +450,50 @@ class TestTracesChallans(_APITestCase):
 		self.assertEqual(api.calls[0].path, "challans/search")
 		self.assertEqual((api.calls[0].body["from"], api.calls[0].body["to"]), ("2026-07-01", "2026-10-31"))
 
-	def test_no_password_asks_for_it_without_a_call(self):
-		challans.forget_traces_password(TAN)
+	def test_no_session_asks_for_the_password_without_a_call(self):
+		challans.forget_traces_session(TAN)
 		api = self.use_api()
 		self.assertRaises(challans.TracesCredentialsRequired, self._lookup)
 		self.assertEqual(api.calls, [])
 
-	def test_rejected_password_is_forgotten_and_asked_again(self):
-		self.use_api(_refused(422, "password_invalid", "TRACES refused the password."))
+	def test_an_ended_session_is_forgotten_and_the_password_asked_again(self):
+		self.use_api(_refused(422, "session_expired", "This TRACES session is not open."))
 		self.assertRaises(challans.TracesCredentialsRequired, self._lookup)
-		self.assertIsNone(challans._get_password(TAN))
+		api = self.use_api()
+		self.assertRaises(challans.TracesCredentialsRequired, self._lookup)
+		self.assertEqual(api.calls, [])
+
+	def test_login(self):
+		api = self.use_api(_ok({"session_id": "S2", "status": "ready"}, 201))
+		challans.open_traces_session(TDSClient(), TAN, "traces-password")
+		self.assertEqual(
+			(api.calls[0].path, api.calls[0].body),
+			("traces/sessions", {"tan": TAN, "password": "traces-password"}),
+		)
+
+	def test_a_rejected_password_is_asked_again(self):
+		self.use_api(_refused(422, "password_invalid", "TRACES refused the password."))
+		self.assertRaisesRegex(
+			challans.TracesCredentialsRequired,
+			"rejected the password",
+			challans.open_traces_session,
+			TDSClient(),
+			TAN,
+			"wrong",
+		)
+
+	def test_a_login_code_is_not_supported(self):
+		challans.forget_traces_session(TAN)
+		self.use_api(_ok({"session_id": "S2", "status": "otp_required", "otp_sent_to": "xxxxxx1234"}, 201))
+		with self.assertRaisesRegex(frappe.ValidationError, "login code"):
+			challans.open_traces_session(TDSClient(), TAN, "traces-password")
+		self.assertRaises(challans.TracesCredentialsRequired, self._lookup)
 
 	def test_other_errors_are_not_swallowed(self):
 		self.use_api(
-			_refused(422, "login_refused", "The account is locked."),
+			_refused(422, "portal_refused", "TRACES refused the query."),
 		)
-		with self.assertRaisesRegex(TDSAPIError, "account is locked"):
+		with self.assertRaisesRegex(TDSAPIError, "refused the query"):
 			self._lookup()
 		self.assertIsNone(challans._get_password(TAN), "another try would count as a wrong login")
 
@@ -537,12 +568,12 @@ class TestTracesPasswordAccess(IntegrationTestCase):
 	def test_password_change_checks_access_to_the_named_company(self):
 		with (
 			patch.object(frappe, "has_permission", side_effect=frappe.PermissionError) as has_permission,
-			patch.object(challans, "keep_traces_password") as save,
+			patch.object(challans, "open_traces_session") as login,
 		):
-			self.assertRaises(frappe.PermissionError, challans.set_traces_password, "Other Co", "secret")
+			self.assertRaises(frappe.PermissionError, challans.login_to_traces, "Other Co", "secret")
 
 		self.assertEqual(has_permission.call_args.kwargs["doc"].company, "Other Co")
-		save.assert_not_called()
+		login.assert_not_called()
 
 
 class TestTDSChallanValidation(IntegrationTestCase):
@@ -1722,9 +1753,12 @@ class TestReturnActions(_ReturnTestCase):
 		self.assertEqual(self.doc.submit_csi_otp("1"), {"message": "The OTP expired.", "attempts_left": 0})
 
 	def test_check_and_import_challans(self):
-		self.addCleanup(challans.forget_traces_password, TAN)
+		self.addCleanup(challans.forget_traces_session, TAN)
 		self.assertTrue(self.doc.check_challans_on_traces()["credentials_required"])
-		challans.set_traces_password(self.company, "traces-password")
+		self.use_api(_refused(422, "password_invalid", "TRACES refused the password."))
+		self.assertTrue(challans.login_to_traces(self.company, "wrong")["credentials_required"])
+		self.use_api(_ok({"session_id": "S1", "status": "ready"}, 201))
+		self.assertEqual(challans.login_to_traces(self.company, "traces-password"), {})
 
 		recorded = {**TRACES_CHALLAN, "deposit_date": "2026-08-07", "amount": 5000.0}
 		new = {**TRACES_CHALLAN, "challan_serial": "09470"}
@@ -1739,14 +1773,15 @@ class TestReturnActions(_ReturnTestCase):
 		created = self.doc.import_traces_challans(result["unrecorded"])
 		self.assertEqual(frappe.db.get_value("TDS Challan", created, "challan_serial_no"), "09470")
 
-		challans.forget_traces_password(TAN)
+		challans.forget_traces_session(TAN)
 		self.assertRaisesRegex(
 			frappe.ValidationError, "login has ended", self.doc.import_traces_challans, result["unrecorded"]
 		)
 
 	def test_check_one_challan(self):
-		challans.keep_traces_password(TAN, "traces-password")
-		self.addCleanup(challans.forget_traces_password, TAN)
+		self.use_api(_ok({"session_id": "S1", "status": "ready"}, 201))
+		challans.login_to_traces(self.company, "traces-password")
+		self.addCleanup(challans.forget_traces_session, TAN)
 		self.use_api(_ok({"challan": {**TRACES_CHALLAN, "amount": 5000.0}}))
 		self.assertEqual(self.challan.check_on_traces(), {"status": "UNCLAIMED", "amount_matches": True})
 		self.use_api(_ok({"challan": None}))
@@ -1778,8 +1813,8 @@ class TestMockMode(_ReturnTestCase):
 
 	def test_mock_traces_mirrors_recorded_challans(self):
 		self.enterContext(patch.dict(frappe.conf, {"tds_api_mock": 1}))
-		challans.keep_traces_password(TAN, "any")
-		self.addCleanup(challans.forget_traces_password, TAN)
+		challans.login_to_traces(self.company, "any")
+		self.addCleanup(challans.forget_traces_session, TAN)
 		result = self.doc.check_challans_on_traces()
 		self.assertEqual(result["recorded"][0]["traces_amount"], 5000)
 		self.assertEqual([c["challan_serial"] for c in result["unrecorded"]], ["99999"])

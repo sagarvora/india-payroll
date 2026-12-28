@@ -26,6 +26,8 @@ def mock_response(method: str, path: str, body: dict) -> dict:
 			return {"status": "succeeded", "output_url": f"{MOCK_SCHEME}{rest[1]}.csi"}
 		# The CSI names its TAN, and the download has only the request's id to go by.
 		return {"request_id": f"MOCK-csi-{body['tan']}", "status": "otp_sent", "attempts_left": 5}
+	if kind == "traces":
+		return {"session_id": "mock", "status": "ready"}
 	if kind == "challans":
 		return _challans(rest[0], body)
 	if kind == "efile":

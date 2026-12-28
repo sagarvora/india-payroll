@@ -1,12 +1,12 @@
 """TDS challan lookups on TRACES.
 
-Each call logs in to TRACES as the deductor, with the TAN's TRACES password in the call:
+One login to TRACES with the TAN's password serves many calls, for up to 2 hours:
 
+    POST /traces/sessions  -> a session
     POST /challans/lookup  -> one challan by BSR code, serial and date
     POST /challans/search  -> challans by deposit date range
 
-Checking and importing are separate calls, so the password is kept, encrypted, in the
-site cache for a few minutes. It is never stored in the database.
+Only the session's ID is kept, in the site cache. The password is not kept at all.
 
 A challan the bank has not reported to the department is missing here as well,
 which is what leaves a CSI empty and fails the FVU. Checking before filing
@@ -16,14 +16,13 @@ catches that while there is still time to take it up with the bank.
 import frappe
 from frappe import _
 from frappe.utils import add_months, flt, get_last_day, getdate, now_datetime
-from frappe.utils.password import decrypt, encrypt
 
 from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient
 from india_payroll.india_payroll.tds.csi import get_csi_date_range
 from india_payroll.india_payroll.tds.validators import validate_tan
 
 NOT_FOUND = "Not Found"
-PASSWORD_TTL = 15 * 60  # seconds
+SESSION_TTL = 2 * 60 * 60  # seconds: the longest that the API keeps a session
 
 MINOR_HEADS = {
 	"200": "TDS Payable by Taxpayer (200)",
@@ -38,7 +37,7 @@ TDS_TYPE_ORDER = (SALARY_TDS, HYBRID_TDS, NON_SALARY_TDS, None)
 
 
 class TracesCredentialsRequired(frappe.ValidationError):
-	"""There is no usable TRACES password for the TAN, so it must be asked for."""
+	"""There is no open TRACES session for the TAN, so the password must be asked for."""
 
 
 def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, deposit_date, **log) -> dict | None:
@@ -89,41 +88,47 @@ def recorded_challan_keys(company: str) -> set:
 
 def _traces_request(client, tan: str, path: str, body: dict, **log) -> dict:
 	tan = validate_tan(tan, "TAN")
-	password = _get_password(tan)
-	if not password:
+	session_id = frappe.cache.get_value(_session_key(tan), user=True, expires=True)
+	if not session_id:
 		raise TracesCredentialsRequired(
 			_("Enter the TRACES password for TAN {0} to check challans.").format(tan)
 		)
 	try:
-		return client.request("POST", path, {"tan": tan, "password": password, **body}, **log)
+		return client.request("POST", path, {"session_id": session_id, **body}, **log)
 	except TDSAPIError as e:
-		if e.code in ("password_invalid", "login_refused"):
-			# Sent again, it would count towards the wrong logins that lock the account.
-			forget_traces_password(tan)
-		if e.code == "password_invalid":
-			frappe.clear_last_message()  # the password prompt says it instead
-			raise TracesCredentialsRequired(
-				_("TRACES rejected the password for TAN {0}. Enter the current one.").format(tan)
-			) from e
-		raise
+		if e.code != "session_expired":
+			raise
+		forget_traces_session(tan)
+		frappe.clear_last_message()  # the password prompt says it instead
+		raise TracesCredentialsRequired(
+			_("The TRACES login for TAN {0} has ended. Enter the password again.").format(tan)
+		) from e
 
 
-def _password_key(tan: str) -> str:
-	return f"india_payroll:traces_password:{tan}"
+def open_traces_session(client, tan: str, password: str) -> None:
+	"""Log in to TRACES, and keep the session for the user who typed the password."""
+	tan = validate_tan(tan, "TAN")
+	try:
+		session = client.request("POST", "traces/sessions", {"tan": tan, "password": password})
+	except TDSAPIError as e:
+		if e.code != "password_invalid":
+			raise
+		frappe.clear_last_message()  # the password prompt says it instead
+		raise TracesCredentialsRequired(
+			_("TRACES rejected the password for TAN {0}. Enter the current one.").format(tan)
+		) from e
+	if session["status"] != "ready":
+		# TRACES can ask for a login code. No account that does is known yet, so there is no step for it here.
+		frappe.throw(_("TRACES asked for a login code for TAN {0}, which is not supported yet.").format(tan))
+	frappe.cache.set_value(_session_key(tan), session["session_id"], user=True, expires_in_sec=SESSION_TTL)
 
 
-def _get_password(tan: str) -> str | None:
-	encrypted = frappe.cache.get_value(_password_key(tan), user=True, expires=True)
-	return decrypt(encrypted) if encrypted else None
+def forget_traces_session(tan: str) -> None:
+	frappe.cache.delete_value(_session_key(tan), user=frappe.session.user)
 
 
-def keep_traces_password(tan: str, password: str) -> None:
-	"""Keep the password for the user who typed it, long enough to check and then import."""
-	frappe.cache.set_value(_password_key(tan), encrypt(password), user=True, expires_in_sec=PASSWORD_TTL)
-
-
-def forget_traces_password(tan: str) -> None:
-	frappe.cache.delete_value(_password_key(tan), user=frappe.session.user)
+def _session_key(tan: str) -> str:
+	return f"india_payroll:traces_session:{tan}"
 
 
 def normalize_bsr(value) -> str:
@@ -221,7 +226,7 @@ def summarize(challan: dict) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-def set_traces_password(company: str, password: str) -> None:
+def login_to_traces(company: str, password: str) -> dict:
 	frappe.has_permission(
 		"TDS Challan", "write", doc=frappe.get_doc({"doctype": "TDS Challan", "company": company}), throw=True
 	)
@@ -230,4 +235,8 @@ def set_traces_password(company: str, password: str) -> None:
 		frappe.throw(
 			_("Company {0} has no TAN. Set it in the company's TDS Deductor Details.").format(company)
 		)
-	keep_traces_password(tan, password)
+	try:
+		open_traces_session(TDSClient(), tan, password)
+	except TracesCredentialsRequired as e:
+		return {"credentials_required": True, "message": str(e)}
+	return {}

@@ -26,7 +26,7 @@ MASK = "***masked***"
 
 # Header/body keys whose values must never be written to logs. A frozenset so it
 # cannot be mutated in place at runtime (defense-in-depth against accidental edits).
-SENSITIVE_KEYS = frozenset({"x-api-key", "otp", "password", "webhook_secret"})
+SENSITIVE_KEYS = frozenset({"x-api-key", "otp", "password", "session_id", "webhook_secret"})
 # `code` is the e-filing code in a request, but the error code in a response.
 SENSITIVE_REQUEST_KEYS = SENSITIVE_KEYS | {"code"}
 URL_SIGNATURE = re.compile(r"(https?://[^\s\"'?]+)\?[^\s\"']*")

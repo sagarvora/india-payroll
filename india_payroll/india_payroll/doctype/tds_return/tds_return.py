@@ -367,7 +367,7 @@ class TDSReturn(Document):
 		try:
 			found = self._search_traces_challans()
 		except TracesCredentialsRequired:
-			# It is only kept for a few minutes, and the list may have been open for longer.
+			# A login lasts up to 2 hours, and the list may have been open for longer.
 			frappe.throw(_("The TRACES login has ended. Run 'Check Challans on TRACES' again."))
 
 		created = []
