@@ -141,10 +141,11 @@ def verify(return_name: str, otp: str) -> dict:
 	frappe.form_dict.pop("otp", None)  # an Error Log entry shows the request's values
 	doc, client = _get_return(return_name), TDSClient()
 	if job := _find_open_request(doc):
-		# So that nobody can cancel the filing here while TRACES is at it.
+		# So that nobody can cancel the filing here while TRACES is at it. Committed before the
+		# call, because other requests have to see it before the return is submitted.
 		_update_action(doc, job["row"], "verifying")
 		doc.save(ignore_permissions=True)
-		frappe.db.commit()  # nosemgrep: must be there for other requests before the return is submitted
+		frappe.db.commit()  # nosemgrep
 	try:
 		request = _call(doc, client, "/verify", {"otp": otp.strip()})
 	except TracesCredentialsRequired as e:
