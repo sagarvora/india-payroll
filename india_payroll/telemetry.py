@@ -31,7 +31,7 @@ CONVERSION_EVENT = "site_converted"
 CONVERSION_WINDOW_DAYS = 14
 
 FIXED_VOCABULARIES = {
-	"step": {"validate", "generate_fvu", "e_file"},
+	"step": {"validate", "generate_fvu", "e_file", "traces_file"},
 	"outcome": {"succeeded", "failed", "timed_out", "stalled"},
 	"quarter": {"Q1", "Q2", "Q3", "Q4"},
 	"return_type": {"Original", "Revised"},
@@ -320,7 +320,7 @@ def on_filing_step_started(doc, step: str) -> None:
 
 def on_filing_step_finished(doc, step: str, outcome: str) -> None:
 	capture_outcome("tds_filing_step_finished", {"step": step, "outcome": outcome, **_return_properties(doc)})
-	if step == "e_file" and outcome == "succeeded":
+	if step in ("e_file", "traces_file") and outcome == "succeeded":
 		capture_first("first_tds_return_filed", {"quarter": doc.quarter}, outcome=True)
 
 

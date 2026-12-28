@@ -26,11 +26,11 @@ from frappe.utils import cint, get_datetime, get_user_display_id
 from india_payroll import telemetry
 from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient
 from india_payroll.india_payroll.tds.filing import (
+	IN_PROGRESS_STATUSES,
 	RECEIPT_PENDING,
 	RECEIPT_UNAVAILABLE,
 	STEP_SPECS,
 	SUCCEEDED,
-	UNCONFIRMED,
 	_check_precondition,
 	_extract_from_zip,
 	_read_attachment,
@@ -40,8 +40,10 @@ from india_payroll.india_payroll.tds.filing import (
 	idempotency_key,
 	poll_receipt,
 	poll_return,
+	refuse_second_filing,
 	start_job,
 	statement_fields,
+	unconfirmed_step,
 )
 
 EFILE_PATH = STEP_SPECS["e_file"]["path"]
@@ -73,13 +75,7 @@ def start(
 	doc = _get_return(return_name)
 	check_supported(doc)
 	_check_precondition(doc, "e_file")
-	if is_unconfirmed(doc) and not cint(confirmed_not_filed):
-		frappe.throw(
-			_(
-				"The last attempt may have filed this return. Check the filed forms on the e-filing "
-				"portal, and file again only if it is not there."
-			)
-		)
+	refuse_second_filing(doc, confirmed_not_filed)
 
 	body = {
 		**statement_fields(doc),
@@ -153,15 +149,18 @@ def cancel(return_name: str) -> dict:
 def record_filing(return_name: str, token_number: str, filing_date: str) -> None:
 	"""Mark a return as filed when only the portal shows that its last attempt went through."""
 	doc = _get_return(return_name)
-	if not is_unconfirmed(doc):
+	if not (step := unconfirmed_step(doc)):
 		frappe.throw(_("Only a filing the portal did not confirm can be recorded by hand."))
+	if doc.filing_status in IN_PROGRESS_STATUSES:
+		# Its result would overwrite the status set here.
+		frappe.throw(_("'{0}' is still in progress. Wait for it to finish.").format(doc.filing_status))
 
 	doc.token_number = _valid_token_number(token_number)
 	doc.filing_date = get_datetime(filing_date)
 	doc.receipt_status = RECEIPT_UNAVAILABLE
-	doc.set_status(STEP_SPECS["e_file"]["done"], save=False)
+	doc.set_status(STEP_SPECS[step]["done"], save=False)
 	doc.add_action(
-		STEP_SPECS["e_file"]["label"],
+		STEP_SPECS[step]["label"],
 		SUCCEEDED,
 		message=_("Found on the portal and recorded by {0}.").format(get_user_display_id()),
 	)
@@ -198,16 +197,6 @@ def needs_token_number(doc) -> bool:
 		and not doc.token_number
 		and doc.receipt_status != RECEIPT_PENDING
 	)
-
-
-def is_unconfirmed(doc) -> bool:
-	"""True when the last attempt may have filed the return without anyone knowing."""
-	rows = [
-		row.status
-		for row in doc.filing_actions
-		if row.request_type == STEP_SPECS["e_file"]["label"] and row.job_id
-	]
-	return bool(rows) and rows[-1] == UNCONFIRMED and doc.filing_status == "Failed"
 
 
 def close_cancelled_efile(doc, job: dict) -> None:

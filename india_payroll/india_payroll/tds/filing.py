@@ -6,12 +6,17 @@ async job to the TDS API and records it in the return's filing log. A scheduled 
 moves the return to the next status. After e-filing it also collects the token number and
 the receipt, which the portal has only some minutes later.
 
+    validate -> file on TRACES
     validate -> generate_fvu -> e_file
+
+TRACES takes small returns as they are, without a CSI file or an FVU: see `traces_filing.py`.
+Any other return is e-filed with an FVU.
 
 Every step has the same contract: POST creates a job and returns signed upload URLs, the
 payload is PUT to those URLs (which is what triggers processing), and GET reads the job
 until it is `succeeded` or `failed`. E-filing also needs a password and a code from a
-person while the job runs, so it is driven from the return: see `efile.py`.
+person while the job runs, so it is driven from the return: see `efile.py`. So is filing on
+TRACES.
 """
 
 import hashlib
@@ -26,6 +31,7 @@ from urllib.parse import quote
 import frappe
 from frappe import _, _lt
 from frappe.utils import (
+	cint,
 	convert_utc_to_system_timezone,
 	flt,
 	get_datetime,
@@ -81,7 +87,16 @@ STEP_SPECS = {
 		"done": "Filed",
 		"path": "efile/jobs",
 	},
+	"traces_file": {
+		"label": "File on TRACES",
+		"in_progress": "Filing on TRACES",
+		"done": "Filed",
+		"path": "filings/requests",
+	},
 }
+
+# The steps that file the return. Only one of them may ever go through.
+FILING_STEPS = ("e_file", "traces_file")
 
 LABEL_TO_STEP = {spec["label"]: step for step, spec in STEP_SPECS.items()}
 IN_PROGRESS_STATUSES = [spec["in_progress"] for spec in STEP_SPECS.values()]
@@ -91,6 +106,9 @@ FAILED = "failed"
 
 # The portal did not answer the submit, so the statement may or may not be filed.
 UNCONFIRMED = "unconfirmed"
+
+# A request to TRACES in one of these has not been submitted.
+NOT_SUBMITTED = ("preparing", "ready", "awaiting_code")
 
 # `receipt_status` on the return. The API reads the token number and the receipt from the
 # portal's list of filed forms, so they come after the filing itself.
@@ -210,6 +228,10 @@ def _check_precondition(doc, step: str) -> None:
 					"with an OTP."
 				)
 			)
+	elif step == "traces_file":
+		if not _is_validated(doc):
+			frappe.throw(_("Validate the return (or explicitly skip validation) before filing it."))
+		_check_statement(doc)
 	elif step == "e_file":
 		if not doc.fvu_file:
 			frappe.throw(_("Generate the FVU file before e-filing."))
@@ -453,7 +475,12 @@ def poll_return(docname: str) -> dict | None:
 		# For example a job that was started before this site moved to this API.
 		error = {"code": JOB_UNKNOWN, "message": _("The API has no record of job {0}.").format(job["job_id"])}
 		data = {"job_id": job["job_id"], "status": FAILED, "error": error}
-	return apply_job(docname, client, data)
+	return apply_job(docname, client, as_job(data))
+
+
+def as_job(data: dict) -> dict:
+	"""A filing request on TRACES reads like a job, but calls its ID `request_id`."""
+	return data if "job_id" in data else {**data, "job_id": data["request_id"]}
 
 
 def _pollable_job(doc) -> dict | None:
@@ -512,7 +539,7 @@ def _succeed(doc, client: TDSClient, job: dict, data: dict) -> None:
 	doc.set_status(spec["done"], save=False)
 	doc.save(ignore_permissions=True)
 	telemetry.on_filing_step_finished(doc, step, "succeeded")
-	if step == "e_file":
+	if step in FILING_STEPS:
 		apply_receipt(doc, client, data)
 
 
@@ -534,19 +561,26 @@ def _give_up_if_old(doc, job: dict, status: str) -> bool:
 		message = _("Job {0} did not complete within {1} minutes (last status: {2}).").format(
 			job["job_id"], limit, status
 		)
-		_stop_unfinished_job(doc, job, "timed_out", message, "timed_out")
+		if job["step"] == "traces_file" and status in NOT_SUBMITTED:
+			_stop_job(doc, job, "timed_out", f"{message} {_('Nothing was filed.')}", "timed_out")
+		else:
+			_stop_unfinished_job(doc, job, "timed_out", message, "timed_out")
 		return True
 	return False
 
 
 def _stop_unfinished_job(doc, job: dict, row_status: str, message: str, outcome: str) -> None:
-	"""Close a job whose end is not known here. An e-filing may have gone through."""
-	if job["step"] == "e_file":
+	"""Close a job whose end is not known here. A filing may have gone through."""
+	if job["step"] in FILING_STEPS:
 		row_status = UNCONFIRMED
-		advice = _("The return may be filed: check the filed forms on the e-filing portal.")
+		advice = _("The return may be filed: check the filed forms on {0}.").format(portal_name(job["step"]))
 	else:
 		advice = _("Run {0} again.").format(STEP_SPECS[job["step"]]["label"])
 	_stop_job(doc, job, row_status, f"{message} {advice}", outcome)
+
+
+def portal_name(step: str) -> str:
+	return _("TRACES") if step == "traces_file" else _("the e-filing portal")
 
 
 def _stop_job(doc, job: dict, row_status: str, message: str, outcome: str) -> None:
@@ -596,6 +630,11 @@ def _fail(doc, client: TDSClient, job: dict, data: dict) -> None:
 			# In front, so that a long list of problems cannot cut it off.
 			message = _("See the attached report {0}. {1}").format(filename, message)
 
+	if step == "traces_file" and (errors := data.get("errors")):
+		problems = traces_problems(errors, json.loads(_read_attachment(doc.sheet_json_file)))
+		doc.validation_issues = _issues(problems)
+		message = f"{message} {' '.join(problems)}"
+
 	_stop_job(doc, job, FAILED, message, "failed")
 
 
@@ -629,17 +668,27 @@ def notice_messages(report: dict, statement: dict) -> list[str]:
 	messages = []
 	for line in report.get("lines") or []:
 		text = f"{NOTICE_KINDS.get(line['kind'], line['kind'])}: {flt(line['amount'], 2)}"
-		if match := ENTRY_PATH.search(line.get("path") or ""):
-			challan = statement["challans"][int(match[1])]
-			text += " " + _("(challan {0})").format(challan.get("challan_serial_number") or _("nil"))
-			if match[2]:
-				entry = challan["entries"][int(match[2])]
-				text = f"{entry.get('name')}, {entry.get('date_of_payment')}: {text}"
-		messages.append(text)
+		messages.append(_with_place(text, line.get("path"), statement))
 	if messages:
 		total = (report.get("summary") or {}).get("total")
 		messages.insert(0, _("Potential notices add up to {0} after rounding.").format(total))
 	return messages
+
+
+def traces_problems(errors: list[dict], statement: dict) -> list[str]:
+	"""One line for each error that TRACES's check found, naming the employee or challan."""
+	return [_with_place(str(error["message"]), error.get("path"), statement) for error in errors]
+
+
+def _with_place(text: str, path: str | None, statement: dict) -> str:
+	if not (match := ENTRY_PATH.search(path or "")):
+		return text
+	challan = statement["challans"][int(match[1])]
+	text += " " + _("(challan {0})").format(challan.get("challan_serial_number") or _("nil"))
+	if match[2]:
+		entry = challan["entries"][int(match[2])]
+		text = f"{entry.get('name')}, {entry.get('date_of_payment')}: {text}"
+	return text
 
 
 def _result_fvu(doc, client: TDSClient, data: dict) -> None:
@@ -668,6 +717,14 @@ def _result_efile(doc, client: TDSClient, data: dict) -> str | None:
 		return _("Filed. The portal's acknowledgement number is {0}.").format(number)
 
 
+def _result_traces(doc, client: TDSClient, data: dict) -> str | None:
+	"""Filed, and TRACES gives the token number at once. Only the receipt comes later."""
+	doc.filing_date = system_datetime(data["filed_at"])
+	doc.receipt_status = RECEIPT_PENDING
+	if number := data.get("acknowledgement_number"):
+		return _("Filed. TRACES's acknowledgement number is {0}.").format(number)
+
+
 # ------------------------------------------------------------------ receipt
 def poll_receipt(docname: str) -> None:
 	"""Ask for the token number and the receipt of a filed return, which may be submitted by now."""
@@ -675,7 +732,7 @@ def poll_receipt(docname: str) -> None:
 	if doc.receipt_status != RECEIPT_PENDING:
 		return
 
-	job_id = _filed_job_id(doc)
+	step, job_id = filed_job(doc)
 	if not job_id:
 		doc.db_set("receipt_status", RECEIPT_UNAVAILABLE)
 		return
@@ -684,7 +741,7 @@ def poll_receipt(docname: str) -> None:
 		client = TDSClient()
 		data = client.request(
 			"GET",
-			f"{STEP_SPECS['e_file']['path']}/{quote(job_id, safe='')}",
+			f"{STEP_SPECS[step]['path']}/{quote(job_id, safe='')}",
 			reference_doctype=doc.doctype,
 			reference_name=doc.name,
 		)
@@ -731,16 +788,45 @@ def _attach_receipt(doc, content: bytes) -> None:
 		raise
 
 
-def _filed_job_id(doc) -> str | None:
-	label = STEP_SPECS["e_file"]["label"]
+def filed_job(doc) -> tuple[str | None, str | None]:
+	"""The step and the ID of the job that filed the return."""
 	return next(
 		(
-			row.job_id
+			(LABEL_TO_STEP[row.request_type], row.job_id)
 			for row in reversed(doc.filing_actions)
-			if row.request_type == label and row.status == SUCCEEDED and row.job_id
+			if LABEL_TO_STEP.get(row.request_type) in FILING_STEPS and row.status == SUCCEEDED and row.job_id
+		),
+		(None, None),
+	)
+
+
+def unconfirmed_step(doc) -> str | None:
+	"""The step whose last attempt may have filed the return without anyone knowing, or None.
+
+	Other steps, such as a new FVU, do not settle it: only a person or a new attempt does.
+	"""
+	if doc.filing_status in ("Filed", "Accepted"):
+		return None
+	row = next(
+		(
+			row
+			for row in reversed(doc.filing_actions)
+			if LABEL_TO_STEP.get(row.request_type) in FILING_STEPS and row.job_id
 		),
 		None,
 	)
+	return LABEL_TO_STEP[row.request_type] if row and row.status == UNCONFIRMED else None
+
+
+def refuse_second_filing(doc, confirmed_not_filed: bool | int | str) -> None:
+	"""Whichever way the last attempt went, a return is filed again only when a person has looked."""
+	if (step := unconfirmed_step(doc)) and not cint(confirmed_not_filed):
+		frappe.throw(
+			_(
+				"The last attempt may have filed this return. Check the filed forms on {0}, and file "
+				"again only if it is not there."
+			).format(portal_name(step))
+		)
 
 
 def system_datetime(value: str):
@@ -752,6 +838,7 @@ _HANDLE_RESULT = {
 	"validate": _result_validate,
 	"generate_fvu": _result_fvu,
 	"e_file": _result_efile,
+	"traces_file": _result_traces,
 }
 
 

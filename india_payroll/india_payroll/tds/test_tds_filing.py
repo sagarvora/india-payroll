@@ -25,6 +25,7 @@ from india_payroll.india_payroll.tds import (
 	filing,
 	mock_api,
 	statement,
+	traces_filing,
 )
 from india_payroll.india_payroll.tds import settings as tds_settings
 from india_payroll.india_payroll.tds.api_client import TDSAPIError, TDSClient, mask_sensitive
@@ -1505,7 +1506,7 @@ class TestEFile(_ReturnTestCase):
 		self.assertEqual(efile.verify(self.doc.name, "918273")["error"]["code"], "submit_unconfirmed")
 		self.doc.reload()
 		self.assertEqual(self.doc.filing_status, "Failed")
-		self.assertTrue(efile.is_unconfirmed(self.doc))
+		self.assertTrue(filing.unconfirmed_step(self.doc))
 		self.assertIn("check the filed forms", self.doc.filing_actions[-1].message)
 
 		api = self.use_api()
@@ -1523,12 +1524,12 @@ class TestEFile(_ReturnTestCase):
 		self._open("e_file", "awaiting_code", minutes_ago=filing.MAX_JOB_AGE_MINUTES + 1)
 		self.use_api(_refused(404, "not_found", "No such job."))
 		self._poll()
-		self.assertTrue(efile.is_unconfirmed(self.doc))
+		self.assertTrue(filing.unconfirmed_step(self.doc))
 		self.assertRaises(frappe.ValidationError, efile.record_filing, self.doc.name, "123", args[2])
 		efile.record_filing(*args)
 		self.doc.reload()
 		self.assertEqual((self.doc.filing_status, self.doc.token_number), ("Filed", TOKEN_NUMBER))
-		self.assertFalse(efile.is_unconfirmed(self.doc))
+		self.assertFalse(filing.unconfirmed_step(self.doc))
 
 	def test_other_failures_can_be_tried_again(self):
 		for code in ("password_invalid", "session_active", "session_lost", "dsc_required"):
@@ -1538,7 +1539,7 @@ class TestEFile(_ReturnTestCase):
 			self.doc.reload()
 			self.assertEqual(self.doc.filing_status, "Failed")
 			self.assertEqual(self.doc.filing_actions[-1].message, f"Failed: {code}.")
-			self.assertFalse(efile.is_unconfirmed(self.doc))
+			self.assertFalse(filing.unconfirmed_step(self.doc))
 			filing._check_precondition(self.doc, "e_file")
 
 	def test_ending_the_other_session_is_asked_for(self):
@@ -1571,6 +1572,288 @@ class TestEFile(_ReturnTestCase):
 				(efile.record_filing, (TOKEN_NUMBER, "2026-10-31")),
 				(efile.check_receipt, ()),
 				(efile.record_token_number, (TOKEN_NUMBER,)),
+			):
+				self.assertRaises(frappe.PermissionError, call, self.doc.name, *args)
+
+
+def _request(status, status_code=200, **data):
+	return _ok({"request_id": "b" * 32, "status": status, **data}, status_code)
+
+
+# Unlike the e-filing portal, TRACES gives the token number with the filing itself.
+TRACES_FILED = {**FILED, "token_number": TOKEN_NUMBER}
+
+
+class TestTracesFiling(_ReturnTestCase):
+	PATH = "filings/requests"
+
+	def setUp(self):
+		super().setUp()
+		self.doc.add_action("Validate", "succeeded", job_id="c" * 32, save=False)
+		self.doc.filing_status = "Validated"
+		self.doc.save()
+		self._log_in()
+		self.addCleanup(challans.forget_traces_session, TAN)
+
+	def _log_in(self):
+		self.use_api(_ok({"session_id": "traces-session", "status": "ready"}))
+		challans.login_to_traces(self.company, "traces-password")
+
+	def _start(self, **args):
+		result = traces_filing.start(self.doc.name, **args)
+		self.doc.reload()
+		return result
+
+	def _open_request(self, status="awaiting_code", minutes_ago=0):
+		self._open("traces_file", status, minutes_ago)
+		self.doc.filing_actions[-1].db_set({"job_id": "b" * 32, "status": status})
+		self.doc.reload()
+
+	def _state(self):
+		self.doc.reload()
+		return self.doc.filing_status, self.doc.filing_actions[-1].status
+
+	def test_whole_flow(self):
+		totals = {"entries": 1, "challans": 1, "tax_deducted": 5000, "tax_deposited": 5000}
+		api = self.use_api(_request("preparing", 201, totals=totals))
+		self.assertEqual(self._start(), {"status": "preparing", "totals": totals})
+		self.assertEqual(self.doc.filing_status, "Filing on TRACES")
+		self.assertEqual((api.calls[0].method, api.calls[0].path), ("POST", self.PATH))
+		body = api.calls[0].body
+		self.assertEqual(
+			{key: value for key, value in body.items() if key != "statement"},
+			{"session_id": "traces-session", "form": "138", "quarter": "Q2", "tax_year": "TY 2026-27"},
+		)
+		self.assertEqual(body["statement"], statement.build_statement(self.doc))
+		self.assertEqual(json.loads(self._attachment("sheet_json_file")), body["statement"])
+
+		api = self.use_api(_request("ready", totals=totals))
+		self.assertEqual(traces_filing.get_status(self.doc.name)["status"], "ready")
+		self.assertEqual((api.calls[0].method, api.calls[0].path), ("GET", f"{self.PATH}/{'b' * 32}"))
+
+		api = self.use_api(_request("awaiting_code"))
+		self.assertEqual(traces_filing.send_otp(self.doc.name, consent=1)["status"], "awaiting_code")
+		self.assertEqual(api.calls[0].path, f"{self.PATH}/{'b' * 32}/otp")
+		self.assertEqual(api.calls[0].body, {"session_id": "traces-session", "consent": True})
+
+		api = self.use_api(_request("succeeded", 201, **TRACES_FILED))
+		with patch.dict(frappe.form_dict, {"otp": "918273"}):
+			result = traces_filing.verify(self.doc.name, " 918273 ")
+			self.assertNotIn("otp", frappe.form_dict)
+		self.assertEqual(result["token_number"], TOKEN_NUMBER)
+		self.assertEqual(api.calls[0].path, f"{self.PATH}/{'b' * 32}/verify")
+		self.assertEqual(api.calls[0].body, {"session_id": "traces-session", "otp": "918273"})
+
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Filed")
+		self.assertEqual((self.doc.token_number, self.doc.receipt_status), (TOKEN_NUMBER, "Pending"))
+		self.assertEqual(self.doc.filing_date, filing.system_datetime("2026-10-31T10:00:00Z"))
+		self.doc.submit()
+
+		api = self.use_api(_request("succeeded", **RECEIPT), files={"receipt.pdf": PDF})
+		filing.poll_open_jobs()
+		self.doc.reload()
+		self.assertEqual(api.calls[0].path, f"{self.PATH}/{'b' * 32}")
+		self.assertEqual(self.doc.receipt_status, "Received")
+		self.assertEqual(self._attachment("receipt_file"), PDF)
+
+		log = frappe.get_all("Integration Request", filters={"reference_docname": self.doc.name}, fields="*")
+		stored = json.dumps([log, self.doc.as_dict()], default=str)
+		for secret in ("918273", "traces-session", "traces-password"):
+			self.assertNotIn(secret, stored)
+
+	def test_what_traces_does_not_take(self):
+		self.assertIsNone(traces_filing.blocked_reason(self.doc))
+		rows = [self.doc.deductees[0]] * (traces_filing.MAX_ENTRIES + 1)
+		with patch.object(self.doc, "deductees", rows[:-1]):
+			self.assertIsNone(traces_filing.blocked_reason(self.doc))
+		with patch.object(self.doc, "deductees", rows):
+			self.assertIn("at most 200", traces_filing.blocked_reason(self.doc))
+		with patch.object(
+			traces_filing,
+			"get_challans_for_period",
+			return_value=[_challan_row(name=self.challan.name, deposit_amount=0)],
+		):
+			self.assertIn("nil challan", traces_filing.blocked_reason(self.doc))
+			api = self.use_api()
+			self.assertRaisesRegex(frappe.ValidationError, "Generate the FVU", self._start)
+			self.assertEqual(api.calls, [])
+
+	def test_unused_challans_are_left_out(self):
+		used = _challan_row(name=self.challan.name)
+		unused, late_fee = _challan_row(name="UNUSED"), _challan_row(name="FEE", tds_amount=0, fee=200)
+		with patch.object(statement, "get_challan_rows", return_value=[used, unused, late_fee]):
+			sent = traces_filing.build_traces_statement(self.doc)["challans"]
+		self.assertEqual([(len(c["entries"]), c["fee"]) for c in sent], [(1, 0), (0, 200)])
+
+	def test_a_return_has_to_be_validated_first(self):
+		self.doc.filing_actions = []
+		self.doc.filing_status = "Draft"
+		self.doc.save()
+		api = self.use_api()
+		self.assertRaisesRegex(frappe.ValidationError, "Validate the return", self._start)
+		self.assertEqual(api.calls, [])
+
+	def test_the_password_is_asked_when_the_login_has_ended(self):
+		ended = _refused(422, "session_expired", "The session ended.")
+		self.use_api(ended)
+		self.assertTrue(self._start()["credentials_required"])
+		self.assertEqual(self.doc.filing_status, "Validated")
+
+		self._open_request()
+		for call, args in (
+			(traces_filing.send_otp, (1,)),
+			(traces_filing.verify, ("918273",)),
+		):
+			self._log_in()
+			self.use_api(ended)
+			self.assertTrue(call(self.doc.name, *args)["credentials_required"])
+			self.assertEqual(self._state()[0], "Filing on TRACES")
+
+	def test_errors_name_the_employee(self):
+		self.use_api(_request("preparing"))
+		self._start()
+		errors = [
+			{"path": "$.challans[0].entries[0].pan", "message": "TRACES does not know this PAN."},
+			{"path": None, "message": "Something else."},
+		]
+		error = {"code": "check_failed", "message": "TRACES's check found errors."}
+		self.use_api(_request("failed", error=error, errors=errors))
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		issues = [issue["message"] for issue in json.loads(self.doc.validation_issues)]
+		name = self.doc.deductees[0].employee_name
+		self.assertIn(name, issues[0])
+		self.assertEqual(issues[1], "Something else.")
+		self.assertIn(name, self.doc.filing_actions[-1].message)
+
+		self.assertIsNone(filing.unconfirmed_step(self.doc), "nothing was submitted")
+		for step in ("traces_file", "generate_fvu"):
+			with patch.object(self.doc, "csi_file", "/private/files/x.csi"):
+				filing._check_precondition(self.doc, step)
+
+	def test_a_wrong_otp_can_be_tried_again(self):
+		self._open_request()
+		error = {"code": "otp_invalid", "message": "The OTP is wrong."}
+		self.use_api(_request("awaiting_code", 201, error=error))
+		self.assertEqual(traces_filing.verify(self.doc.name, "000001")["error"], error)
+		self.assertEqual(self._state(), ("Filing on TRACES", "awaiting_code"))
+
+	def test_consent_is_needed(self):
+		self._open_request("ready")
+		api = self.use_api()
+		self.assertRaises(frappe.ValidationError, traces_filing.send_otp, self.doc.name)
+		self.assertEqual(api.calls, [])
+
+	def test_a_lost_answer_reads_the_request_and_never_submits_twice(self):
+		self._open_request()
+		for lost in (requests.ReadTimeout("timed out"), _refused(409, "verify_in_progress", "Running.")):
+			api = self.use_api(lost, _request("awaiting_code"))
+			traces_filing.verify(self.doc.name, "918273")
+			self.assertEqual([call.method for call in api.calls], ["POST", "GET"])
+
+		self.use_api(requests.ReadTimeout("timed out"), _request("succeeded", **TRACES_FILED))
+		traces_filing.verify(self.doc.name, "918273")
+		self.assertEqual(self._state(), ("Filed", "succeeded"))
+
+	def test_an_unconfirmed_submit_is_looked_up_and_not_sent_again(self):
+		self._open_request()
+		error = {"code": "submit_unconfirmed", "message": "TRACES did not answer the submit."}
+		self.use_api(_request("verifying", 201, error=error))
+		self.assertEqual(traces_filing.verify(self.doc.name, "918273")["status"], "verifying")
+		self.assertEqual(self._state(), ("Filing on TRACES", "verifying"))
+
+		api = self.use_api(_request("verifying"), _request("succeeded", **TRACES_FILED))
+		self.assertEqual(traces_filing.look_up(self.doc.name)["status"], "succeeded")
+		self.assertEqual(api.calls[1].body["otp"], traces_filing.LOOK_UP_OTP)
+		self.assertEqual(self._state(), ("Filed", "succeeded"))
+
+	def test_look_up_sends_no_otp_before_a_submit(self):
+		self._open_request()
+		api = self.use_api(_request("awaiting_code"))
+		self.assertEqual(traces_filing.look_up(self.doc.name)["status"], "awaiting_code")
+		self.assertEqual([call.method for call in api.calls], ["GET"])
+
+	def test_neither_way_files_after_an_unconfirmed_attempt_on_the_other(self):
+		filing._attach(self.doc, "fvu_file", "o.zip", _zip(**{"138RQ2__fvu": "FVU"}))
+		self.doc.reload()
+		start_efile = lambda: efile.start(self.doc.name, "password")  # noqa: E731
+		for step, start in (("traces_file", start_efile), ("e_file", self._start)):
+			self._open(step, "verifying", minutes_ago=filing.MAX_JOB_AGE_MINUTES + 1)
+			self.use_api(*[_response(503)] * 3)
+			self._poll()
+			self.assertEqual(filing.unconfirmed_step(self.doc), step)
+			api = self.use_api()
+			self.assertRaisesRegex(frappe.ValidationError, "may have filed", start)
+			self.assertEqual(api.calls, [])
+
+		self.use_api(_request("preparing"))
+		self._start(confirmed_not_filed=1)
+		self.assertEqual(self.doc.filing_status, "Filing on TRACES")
+
+	def test_a_new_fvu_does_not_settle_an_unconfirmed_attempt(self):
+		self._open("traces_file", "verifying", minutes_ago=filing.MAX_JOB_AGE_MINUTES + 1)
+		self.use_api(*[_response(503)] * 3)
+		self._poll()
+
+		self._open("generate_fvu")
+		args = (self.doc.name, TOKEN_NUMBER, "2026-10-31 15:30:00")
+		self.assertRaisesRegex(frappe.ValidationError, "still in progress", efile.record_filing, *args)
+		self.use_api(
+			_job("succeeded", output_url=SIGNED_URL.format("o.zip")),
+			files={"o.zip": _zip(**{"138RQ2__fvu": "FVU"})},
+		)
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "FVU Generated")
+		self.assertEqual(filing.unconfirmed_step(self.doc), "traces_file")
+		api = self.use_api()
+		self.assertRaisesRegex(
+			frappe.ValidationError, "may have filed", efile.start, self.doc.name, "password"
+		)
+		self.assertEqual(api.calls, [])
+
+	def test_a_filing_found_on_traces_is_recorded_by_hand(self):
+		self._open_request("verifying", minutes_ago=filing.MAX_JOB_AGE_MINUTES + 1)
+		self.use_api(_request("verifying"))
+		self._poll()
+		self.assertIn("filed forms on TRACES", self.doc.filing_actions[-1].message)
+		efile.record_filing(self.doc.name, TOKEN_NUMBER, "2026-10-31 15:30:00")
+		self.assertEqual(self._state(), ("Filed", "succeeded"))
+		self.assertEqual(self.doc.filing_actions[-1].request_type, "File on TRACES")
+
+	def test_a_request_left_before_the_submit_is_simply_closed(self):
+		self._open_request("ready", minutes_ago=filing.MAX_JOB_AGE_MINUTES + 1)
+		self.use_api(_request("ready"))
+		self._poll()
+		self.assertEqual(self.doc.filing_status, "Failed")
+		self.assertIn("Nothing was filed", self.doc.filing_actions[-1].message)
+		self.assertIsNone(filing.unconfirmed_step(self.doc))
+
+	def test_cancel(self):
+		self._open_request()
+		self.use_api(_request("awaiting_code"))
+		self.assertEqual(traces_filing.cancel(self.doc.name), {"status": "closed"})
+		self.assertEqual(self._state(), ("Validated", "cancelled"))
+
+	def test_cancel_is_refused_once_the_otp_was_sent_in(self):
+		self._open_request("verifying")
+		self.use_api(_request("awaiting_code"))
+		self.assertEqual(traces_filing.cancel(self.doc.name)["status"], "awaiting_code")
+		self.assertEqual(self.doc.reload().filing_status, "Filing on TRACES")
+
+		self.use_api(_request("succeeded", **TRACES_FILED))
+		self.assertEqual(traces_filing.cancel(self.doc.name)["status"], "succeeded")
+		self.assertEqual(self._state(), ("Filed", "succeeded"))
+
+	def test_write_access_is_needed(self):
+		with self.set_user("Guest"):
+			for call, args in (
+				(traces_filing.start, ()),
+				(traces_filing.get_status, ()),
+				(traces_filing.send_otp, (1,)),
+				(traces_filing.verify, ("1",)),
+				(traces_filing.look_up, ()),
+				(traces_filing.cancel, ()),
 			):
 				self.assertRaises(frappe.PermissionError, call, self.doc.name, *args)
 
@@ -1804,6 +2087,25 @@ class TestMockMode(_ReturnTestCase):
 
 		filing.poll_receipt(self.doc.name)
 		self.doc.reload()
+		self.assertEqual(self.doc.token_number, mock_api.MOCK_TOKEN_NUMBER)
+		self.assertTrue(self.doc.receipt_file)
+		self.assertEqual(api.calls, [])
+
+	def test_filing_on_traces_runs_without_the_api(self):
+		self.enterContext(patch.dict(frappe.conf, {"tds_api_mock": 1, "ic_api_secret": None}))
+		api = self.use_api()
+		challans.login_to_traces(self.company, "any")
+		self.addCleanup(challans.forget_traces_session, TAN)
+		self._run("validate")
+		self._poll()
+
+		request = traces_filing.start(self.doc.name)
+		self.assertEqual((request["status"], request["totals"]["tax_deducted"]), ("ready", 5000))
+		self.assertEqual(traces_filing.send_otp(self.doc.name, 1)["status"], "awaiting_code")
+		traces_filing.verify(self.doc.name, "123456")
+		filing.poll_receipt(self.doc.name)
+		self.doc.reload()
+		self.assertEqual(self.doc.filing_status, "Filed")
 		self.assertEqual(self.doc.token_number, mock_api.MOCK_TOKEN_NUMBER)
 		self.assertTrue(self.doc.receipt_file)
 		self.assertEqual(api.calls, [])

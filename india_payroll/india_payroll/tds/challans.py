@@ -42,7 +42,7 @@ class TracesCredentialsRequired(frappe.ValidationError):
 
 def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, deposit_date, **log) -> dict | None:
 	"""The challan as TRACES has it, or None when TRACES has no such challan."""
-	return _traces_request(
+	return traces_request(
 		client,
 		tan,
 		"challans/lookup",
@@ -57,7 +57,7 @@ def fetch_challan(client, tan: str, bsr_code: str, challan_serial: str, deposit_
 
 def search_challans(client, tan: str, from_date, to_date, **log) -> list[dict]:
 	"""Every challan TRACES has for the TAN with a deposit date in the range."""
-	return _traces_request(
+	return traces_request(
 		client,
 		tan,
 		"challans/search",
@@ -86,13 +86,12 @@ def recorded_challan_keys(company: str) -> set:
 	}
 
 
-def _traces_request(client, tan: str, path: str, body: dict, **log) -> dict:
+def traces_request(client, tan: str, path: str, body: dict, **log) -> dict:
+	"""POST with the user's TRACES session. Raises TracesCredentialsRequired when there is none."""
 	tan = validate_tan(tan, "TAN")
 	session_id = frappe.cache.get_value(_session_key(tan), user=True, expires=True)
 	if not session_id:
-		raise TracesCredentialsRequired(
-			_("Enter the TRACES password for TAN {0} to check challans.").format(tan)
-		)
+		raise TracesCredentialsRequired(_("Enter the TRACES password for TAN {0}.").format(tan))
 	try:
 		return client.request("POST", path, {"session_id": session_id, **body}, **log)
 	except TDSAPIError as e:

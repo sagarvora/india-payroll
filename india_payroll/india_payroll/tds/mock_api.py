@@ -35,6 +35,8 @@ def mock_response(method: str, path: str, body: dict) -> dict:
 		return _challans(rest[0], body)
 	if kind == "efile":
 		return _efile(method, rest, body)
+	if kind == "filings":
+		return _filing(rest, body)
 
 	if method == "POST":
 		return {
@@ -76,6 +78,32 @@ def _efile(method: str, rest: list, body: dict) -> dict:
 			"receipt_url": f"{MOCK_SCHEME}receipt",
 		}
 	return job
+
+
+def _filing(rest: list, body: dict) -> dict:
+	"""A filing on TRACES. TRACES's check passes at once."""
+	request_id = rest[1] if len(rest) > 1 else f"{body['session_id']}-{body['quarter']}"
+	action = rest[2] if len(rest) > 2 else None
+	request = {"request_id": request_id, "status": "ready"}
+	filed = {
+		"request_id": request_id,
+		"status": "succeeded",
+		"token_number": MOCK_TOKEN_NUMBER,
+		"acknowledgement_number": MOCK_ACKNOWLEDGEMENT_NUMBER,
+		"filed_at": "2026-10-31T10:00:00Z",
+	}
+	if not action and body:
+		entries = [entry for challan in body["statement"]["challans"] for entry in challan["entries"]]
+		totals = {key: sum(entry[key] for entry in entries) for key in ("tax_deducted", "tax_deposited")}
+		counts = {"entries": len(entries), "challans": len(body["statement"]["challans"])}
+		return {**request, "totals": counts | totals}
+	if action == "otp":
+		return {**request, "status": "awaiting_code"}
+	if action == "verify":
+		return {**filed, "receipt_status": "pending"}
+	if frappe.db.exists("TDS Return Action", {"job_id": request_id, "status": "succeeded"}):
+		return {**filed, "receipt_status": "ready", "receipt_url": f"{MOCK_SCHEME}receipt"}
+	return request
 
 
 def _challans(action: str, body: dict) -> dict:

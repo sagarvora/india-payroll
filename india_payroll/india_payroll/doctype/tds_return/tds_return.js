@@ -125,7 +125,7 @@ frappe.ui.form.on("TDS Return", {
 				frm.add_custom_button(
 					__("Fetch CSI"),
 					() => prompt_csi_otp(frm),
-					__("File Return")
+					fvu_button_group(frm)
 				);
 			}
 
@@ -176,13 +176,41 @@ frappe.ui.form.on("TDS Return", {
 	},
 });
 
+// TRACES takes most returns as they are. The FVU and e-filing are for the others, and stay
+// there as the second way.
 function add_filing_buttons(frm) {
-	const step = (label, action) => frm.add_custom_button(label, action, __("File Return"));
+	const group = fvu_button_group(frm);
 	const run = (method) => () => frm.call(method).then(() => frm.reload_doc());
 
-	step(__("1. Validate"), run("validate_return"));
-	step(__("2. Generate FVU"), run("generate_fvu"));
-	step(__("3. E-File"), () => e_file(frm));
+	frm.add_custom_button(__("1. Validate"), run("validate_return"), __("File Return"));
+	const blocked_reason = traces_blocked_reason(frm);
+	if (blocked_reason) {
+		frm.dashboard.add_comment(
+			__("This return cannot be filed on TRACES. {0} Generate the FVU and e-file it.", [
+				frappe.utils.escape_html(blocked_reason),
+			]),
+			"blue",
+			true
+		);
+		frm.add_custom_button(__("2. Generate FVU"), run("generate_fvu"), group);
+		frm.add_custom_button(__("3. E-File"), () => e_file(frm), group);
+	} else {
+		frm.add_custom_button(
+			__("2. File on TRACES"),
+			() => file_on_traces(frm),
+			__("File Return")
+		);
+		frm.add_custom_button(__("Generate FVU"), run("generate_fvu"), group);
+		frm.add_custom_button(__("E-File"), () => e_file(frm), group);
+	}
+}
+
+function traces_blocked_reason(frm) {
+	return frm.doc.__onload && frm.doc.__onload.traces_blocked_reason;
+}
+
+function fvu_button_group(frm) {
+	return traces_blocked_reason(frm) ? __("File Return") : __("E-File with an FVU");
 }
 
 // The portal sends an OTP before it gives the CSI file, so the download runs in two
@@ -251,11 +279,198 @@ function with_attempts(message, attempts_left) {
 	])}`;
 }
 
+const TRACES_CONSENT = __(
+	"The authorised person agrees: I hereby give my consent to CPC(TDS) to use my Name and Date of Birth with UIDAI for authentication purpose."
+);
+
+function traces_call(frm, method, args, freeze_message) {
+	return window.india_payroll.tds.with_traces_credentials(frm.doc.company, () =>
+		frappe
+			.call({
+				method: `india_payroll.india_payroll.tds.traces_filing.${method}`,
+				args: { return_name: frm.doc.name, ...args },
+				freeze: true,
+				freeze_message,
+			})
+			.then((r) => r.message)
+	);
+}
+
+function file_on_traces(frm) {
+	if (frm.doc.filing_status === "Filing on TRACES") {
+		traces_call(frm, "get_status").then((request) => show_traces_request(frm, request));
+	} else if (is_filing_unconfirmed(frm)) {
+		prompt_unconfirmed_filing(frm, () => start_on_traces(frm, { confirmed_not_filed: 1 }));
+	} else {
+		start_on_traces(frm);
+	}
+}
+
+function start_on_traces(frm, args = {}) {
+	frappe.confirm(
+		__(
+			"This puts the return on TRACES as the draft of this quarter, in place of any draft that is there, and has TRACES check it. Nothing is filed before you enter an OTP, which goes to the mobile linked with the authorised person's Aadhaar. Continue?"
+		),
+		() =>
+			traces_call(frm, "start", args, __("Sending the return to TRACES...")).then(
+				(request) => frm.reload_doc().then(() => show_traces_request(frm, request))
+			)
+	);
+}
+
+// Shows whatever the request needs from the person next, until it ends.
+function show_traces_request(frm, request, polls = 0) {
+	const error = request.error || {};
+	const again = () =>
+		traces_call(frm, "get_status").then((next) => show_traces_request(frm, next, polls + 1));
+
+	if (request.status === "ready") {
+		prompt_traces_consent(frm, request);
+	} else if (request.status === "awaiting_code") {
+		prompt_traces_otp(frm, request);
+	} else if (request.status === "succeeded") {
+		frm.reload_doc();
+		frappe.msgprint({
+			message: __("Filed. The token number is {0}. {1}", [
+				frappe.utils.escape_html(request.token_number || ""),
+				request.receipt_status === "pending" ? TRACES_RECEIPT_IS_COMING : "",
+			]),
+			title: __("File on TRACES"),
+			indicator: "green",
+		});
+	} else if (["failed", "closed"].includes(request.status)) {
+		frm.reload_doc().then(() => {
+			if (is_filing_unconfirmed(frm)) {
+				prompt_unconfirmed_filing(frm, () =>
+					start_on_traces(frm, { confirmed_not_filed: 1 })
+				);
+			} else if (error.message) {
+				frappe.msgprint({
+					message: frappe.utils.escape_html(error.message),
+					title: __("File on TRACES"),
+					indicator: "red",
+				});
+			}
+		});
+	} else if (polls < EFILE_MAX_POLLS) {
+		frappe.dom.freeze(
+			request.status === "verifying"
+				? __("The return was submitted. Looking for it on TRACES.")
+				: __("TRACES is checking the return. This can take a minute.")
+		);
+		setTimeout(() => {
+			frappe.dom.unfreeze();
+			again();
+		}, EFILE_POLL_SECONDS * 1000);
+	} else if (request.status === "verifying") {
+		frm.reload_doc().then(() =>
+			frappe.confirm(
+				__(
+					"The return was submitted, but TRACES has not confirmed it yet. Do not file it again. Look on TRACES once more now?"
+				),
+				() =>
+					traces_call(frm, "look_up", {}, __("Looking on TRACES...")).then((next) =>
+						show_traces_request(frm, next)
+					)
+			)
+		);
+	} else {
+		frm.reload_doc();
+		frappe.msgprint(
+			__("TRACES is slow. Press File on TRACES again in a few minutes to continue.")
+		);
+	}
+}
+
+function traces_dialog(frm, options) {
+	return filing_dialog({
+		...options,
+		cancel: () =>
+			traces_call(frm, "cancel").then((request) => show_traces_request(frm, request)),
+	});
+}
+
+function traces_totals(request) {
+	const totals = request.totals;
+	if (!totals) return { fieldtype: "HTML", fieldname: "totals", options: "" };
+	const rows = [
+		[__("Deduction Rows"), totals.entries],
+		[__("Challans"), totals.challans],
+		[__("Tax Deducted"), format_currency(totals.tax_deducted, "INR")],
+		[__("Tax Deposited"), format_currency(totals.tax_deposited, "INR")],
+	]
+		.map(([label, value]) => `<tr><td>${label}</td><td class="text-right">${value}</td></tr>`)
+		.join("");
+	return {
+		fieldtype: "HTML",
+		fieldname: "totals",
+		options: `<table class="table table-bordered table-sm"><tbody>${rows}</tbody></table>`,
+	};
+}
+
+function send_traces_otp(frm, request) {
+	traces_call(frm, "send_otp", { consent: 1 }, __("Sending the OTP..."))
+		.then((next) => show_traces_request(frm, next))
+		.catch(() => show_traces_request(frm, request));
+}
+
+function prompt_traces_consent(frm, request) {
+	traces_dialog(frm, {
+		title: __("TRACES Accepts This Return"),
+		label: __("Send OTP"),
+		fields: [
+			efile_message(request),
+			traces_totals(request),
+			{ fieldname: "consent", fieldtype: "Check", label: TRACES_CONSENT },
+		],
+		action: ({ consent }) => {
+			if (consent) return send_traces_otp(frm, request);
+			frappe.show_alert({
+				message: __("The authorised person has to agree before an OTP can be sent."),
+				indicator: "orange",
+			});
+			prompt_traces_consent(frm, request);
+		},
+	});
+}
+
+function prompt_traces_otp(frm, request) {
+	const dialog = traces_dialog(frm, {
+		title: __("File the Return"),
+		label: __("File Return"),
+		fields: [
+			efile_message(request),
+			traces_totals(request),
+			{
+				fieldname: "otp",
+				fieldtype: "Data",
+				label: __("OTP"),
+				reqd: 1,
+				description: __(
+					"Sent to the mobile linked with the authorised person's Aadhaar. This files the return, and cannot be undone."
+				),
+			},
+		],
+		action: ({ otp }) =>
+			traces_call(frm, "verify", { otp }, __("Filing the return..."))
+				.then((next) => show_traces_request(frm, next))
+				// The answer was lost, not the filing: ask what became of it.
+				.catch(() =>
+					traces_call(frm, "get_status").then((next) => show_traces_request(frm, next))
+				),
+	});
+	dialog.add_custom_action(__("Send Another OTP"), () => {
+		dialog.hide();
+		send_traces_otp(frm, request);
+	});
+}
+
 const EFILE_POLL_SECONDS = 4;
 const EFILE_MAX_POLLS = 45;
 const RECEIPT_IS_COMING = __(
 	"The token number and the receipt take some time to appear on the portal, and are added here by themselves."
 );
+const TRACES_RECEIPT_IS_COMING = __("The receipt is being made, and is added here by itself.");
 const STAY_OUT_OF_PORTAL = __(
 	"Until then, do not log in to the e-filing portal with this TAN: it would stop this."
 );
@@ -282,7 +497,9 @@ function e_file(frm) {
 	if (frm.doc.filing_status === "Filing") {
 		efile_call(frm, "get_status").then((job) => show_efile_job(frm, job));
 	} else if (is_filing_unconfirmed(frm)) {
-		prompt_unconfirmed_filing(frm);
+		prompt_unconfirmed_filing(frm, () =>
+			prompt_efile_password(frm, { confirmed_not_filed: 1 })
+		);
 	} else {
 		prompt_efile_password(frm);
 	}
@@ -342,7 +559,9 @@ function show_efile_job(frm, job, polls = 0) {
 	} else if (["failed", "closed"].includes(job.status)) {
 		frm.reload_doc().then(() => {
 			if (is_filing_unconfirmed(frm)) {
-				prompt_unconfirmed_filing(frm);
+				prompt_unconfirmed_filing(frm, () =>
+					prompt_efile_password(frm, { confirmed_not_filed: 1 })
+				);
 			} else if (error.message && error.code !== "cancelled") {
 				frappe.msgprint({
 					message: frappe.utils.escape_html(error.message),
@@ -394,7 +613,12 @@ function show_receipt_state(frm) {
 	if (frm.doc.docstatus === 2) return;
 
 	if (frm.doc.receipt_status === "Pending") {
-		frm.dashboard.add_comment(`${RECEIPT_IS_COMING} ${STAY_OUT_OF_PORTAL}`, "blue", true);
+		const on_traces = frm.doc.__onload && frm.doc.__onload.filed_step === "traces_file";
+		frm.dashboard.add_comment(
+			on_traces ? TRACES_RECEIPT_IS_COMING : `${RECEIPT_IS_COMING} ${STAY_OUT_OF_PORTAL}`,
+			"blue",
+			true
+		);
 		check_receipt(frm);
 	} else if (frm.doc.__onload && frm.doc.__onload.needs_token_number) {
 		frm.dashboard.add_comment(
@@ -410,7 +634,7 @@ function show_receipt_state(frm) {
 	} else if (frm.doc.receipt_status === "Unavailable" && !frm.doc.receipt_file) {
 		frm.dashboard.add_comment(
 			__(
-				"The receipt could not be fetched. Download it from the filed forms on the e-filing portal and attach it here."
+				"The receipt could not be fetched. Download it from the filed forms on the portal where you filed the return, and attach it here."
 			),
 			"orange",
 			true
@@ -454,7 +678,14 @@ function prompt_token_number(frm) {
 	);
 }
 
-function efile_dialog(frm, { title, fields, label, action }) {
+function efile_dialog(frm, options) {
+	return filing_dialog({
+		...options,
+		cancel: () => efile_call(frm, "cancel").then((job) => show_efile_job(frm, job)),
+	});
+}
+
+function filing_dialog({ title, fields, label, action, cancel }) {
 	const dialog = new frappe.ui.Dialog({
 		title,
 		fields,
@@ -466,7 +697,7 @@ function efile_dialog(frm, { title, fields, label, action }) {
 		secondary_action_label: __("Cancel Filing"),
 		secondary_action() {
 			dialog.hide();
-			efile_call(frm, "cancel").then((job) => show_efile_job(frm, job));
+			cancel();
 		},
 	});
 	dialog.show();
@@ -546,11 +777,13 @@ function prompt_efile_code(frm, job) {
 }
 
 function is_filing_unconfirmed(frm) {
-	return frm.doc.__onload && frm.doc.__onload.filing_unconfirmed;
+	return Boolean(frm.doc.__onload && frm.doc.__onload.unconfirmed_step);
 }
 
 // The last attempt may have filed the return. Only the portal can tell, so ask the person.
-function prompt_unconfirmed_filing(frm) {
+function prompt_unconfirmed_filing(frm, file_again) {
+	const on_traces = frm.doc.__onload.unconfirmed_step === "traces_file";
+	const portal = on_traces ? __("TRACES") : __("the e-filing portal");
 	const dialog = new frappe.ui.Dialog({
 		title: __("Was This Return Filed?"),
 		fields: [
@@ -558,7 +791,8 @@ function prompt_unconfirmed_filing(frm) {
 				fieldname: "note",
 				fieldtype: "HTML",
 				options: `<p>${__(
-					"The portal did not confirm the last attempt. Look for this return in the filed forms on the e-filing portal. If it is there, enter its details here. File again only if it is not."
+					"{0} did not confirm the last attempt. Look for this return in the filed forms there. If you find it, enter its details here. File again only if it is not there.",
+					[portal]
 				)}</p>`,
 			},
 			{
@@ -582,7 +816,7 @@ function prompt_unconfirmed_filing(frm) {
 		secondary_action_label: __("It Is Not There, File Again"),
 		secondary_action() {
 			dialog.hide();
-			prompt_efile_password(frm, { confirmed_not_filed: 1 });
+			file_again();
 		},
 	});
 	dialog.show();
@@ -787,7 +1021,7 @@ function prompt_skip_validation(frm) {
 			frm.call("skip_validation", { reason: values.reason }).then(() => {
 				frm.reload_doc();
 				frappe.show_alert({
-					message: __("Validation skipped. You can now generate the FVU."),
+					message: __("Validation skipped. You can now file the return."),
 					indicator: "orange",
 				});
 			});
