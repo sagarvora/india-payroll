@@ -850,6 +850,8 @@ class TestCredentialResolution(IntegrationTestCase):
 
 	def test_the_client_uses_the_hidden_fields(self):
 		values = {"enable_tds_filing": 1, "tds_api_key": "key_live_SITE", "tds_api_secret": "site"}
+		# The switch itself needs the key that filing uses.
+		self.enterContext(patch.dict(frappe.conf, {"ic_api_secret": "test-api-key"}))
 		with self.change_settings("Payroll Settings", {**values, "tds_sandbox_mode": 0}, commit=False):
 			client = SandboxTDSClient()
 		self.assertEqual((client.api_key, client.api_secret), ("key_live_SITE", "site"))
