@@ -29,6 +29,8 @@ MASK = "***masked***"
 SENSITIVE_KEYS = frozenset({"x-api-key", "otp", "password", "session_id", "webhook_secret"})
 # `code` is the e-filing code in a request, but the error code in a response.
 SENSITIVE_REQUEST_KEYS = SENSITIVE_KEYS | {"code"}
+# The whole return, with everyone's PAN and salary. The TDS Return has it as an attachment.
+UNLOGGED_REQUEST_KEYS = SENSITIVE_REQUEST_KEYS | {"statement"}
 URL_SIGNATURE = re.compile(r"(https?://[^\s\"'?]+)\?[^\s\"']*")
 
 
@@ -180,7 +182,7 @@ class TDSClient:
 				"request_description": f"{method} {url}"[:140],
 				"status": "Failed" if error else "Completed",
 				"url": url,
-				"data": _pretty(mask_sensitive(request_body, SENSITIVE_REQUEST_KEYS), secrets),
+				"data": _pretty(mask_sensitive(request_body, UNLOGGED_REQUEST_KEYS), secrets),
 				"output": _pretty(mask_sensitive(output), secrets),
 				"error": _pretty(mask_sensitive(error), secrets),
 				"reference_doctype": reference_doctype,

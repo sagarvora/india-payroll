@@ -1661,6 +1661,8 @@ class TestTracesFiling(_ReturnTestCase):
 		stored = json.dumps([log, self.doc.as_dict()], default=str)
 		for secret in ("918273", "traces-session", "traces-password"):
 			self.assertNotIn(secret, stored)
+		self.assertTrue(self.doc.deductees[0].pan)
+		self.assertNotIn(self.doc.deductees[0].pan, json.dumps(log, default=str))
 
 	def test_what_traces_does_not_take(self):
 		self.assertIsNone(traces_filing.blocked_reason(self.doc))
