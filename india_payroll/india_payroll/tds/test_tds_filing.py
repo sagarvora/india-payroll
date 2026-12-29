@@ -2034,8 +2034,10 @@ class TestReceipt(_ReturnTestCase):
 		self.doc.cancel()
 		amended = frappe.copy_doc(self.doc)
 		amended.amended_from = self.doc.name
+		for doc in (amended, *amended.get_all_children()):
+			doc.docstatus = 0  # `copy_doc` keeps it in tests, unlike the Amend button
 		amended.insert()
-		self.assertTrue(amended.name)
+		self.assertEqual((amended.docstatus, amended.filing_status), (0, "Rejected"))
 
 	def test_the_portals_check_is_not_awaited_for_ever(self):
 		self._file(**RECEIPT, filing_status="acknowledged")
