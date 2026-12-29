@@ -165,7 +165,7 @@ frappe.ui.form.on("TDS Return", {
 			__("Status: {0}", [status]),
 			status === "Filed" || status === "Accepted"
 				? "green"
-				: status === "Failed"
+				: ["Failed", "Rejected"].includes(status)
 				? "red"
 				: "orange"
 		);
@@ -470,6 +470,9 @@ const EFILE_MAX_POLLS = 45;
 const RECEIPT_IS_COMING = __(
 	"The token number and the receipt take some time to appear on the portal, and are added here by themselves."
 );
+const PORTAL_IS_CHECKING = __(
+	"The portal checks the file now and can still reject it. This return shows the result."
+);
 const TRACES_RECEIPT_IS_COMING = __("The receipt is being made, and is added here by itself.");
 const STAY_OUT_OF_PORTAL = __(
 	"Until then, do not log in to the e-filing portal with this TAN: it would stop this."
@@ -542,6 +545,7 @@ function show_efile_job(frm, job, polls = 0) {
 		prompt_efile_code(frm, job);
 	} else if (job.status === "succeeded") {
 		frm.reload_doc();
+		if (job.filing_status === "rejected") return; // the form says why
 		frappe.msgprint({
 			message: filed_message(job),
 			title: __("E-File Return"),
@@ -602,6 +606,9 @@ function filed_message(job) {
 			])
 		);
 	}
+	if (job.filing_status === "acknowledged") {
+		lines.push(PORTAL_IS_CHECKING);
+	}
 	if (job.receipt_status === "pending") {
 		lines.push(RECEIPT_IS_COMING, STAY_OUT_OF_PORTAL);
 	}
@@ -612,14 +619,29 @@ function filed_message(job) {
 function show_receipt_state(frm) {
 	if (frm.doc.docstatus === 2) return;
 
-	if (frm.doc.receipt_status === "Pending") {
+	if (frm.doc.__onload && frm.doc.__onload.awaits_portal) check_receipt(frm);
+
+	if (frm.doc.filing_status === "Rejected") {
+		frm.dashboard.add_comment(
+			frm.doc.docstatus === 1
+				? __(
+						"This return is not filed: the portal rejected it. Cancel and amend it, correct it, and file it again."
+				  )
+				: __(
+						"This return is not filed: the portal rejected it. Correct it, and file it again."
+				  ),
+			"red",
+			true
+		);
+	} else if (frm.doc.receipt_status === "Pending") {
 		const on_traces = frm.doc.__onload && frm.doc.__onload.filed_step === "traces_file";
 		frm.dashboard.add_comment(
 			on_traces ? TRACES_RECEIPT_IS_COMING : `${RECEIPT_IS_COMING} ${STAY_OUT_OF_PORTAL}`,
 			"blue",
 			true
 		);
-		check_receipt(frm);
+	} else if (frm.doc.__onload && frm.doc.__onload.awaits_portal) {
+		frm.dashboard.add_comment(`${PORTAL_IS_CHECKING} ${STAY_OUT_OF_PORTAL}`, "blue", true);
 	} else if (frm.doc.__onload && frm.doc.__onload.needs_token_number) {
 		frm.dashboard.add_comment(
 			__(
@@ -645,7 +667,7 @@ function show_receipt_state(frm) {
 function check_receipt(frm) {
 	if (!frm.perm[0].write) return;
 
-	const { name, receipt_status, token_number } = frm.doc;
+	const { name, filing_status, receipt_status, token_number } = frm.doc;
 	frappe
 		.call({
 			method: "india_payroll.india_payroll.tds.efile.check_receipt",
@@ -653,7 +675,8 @@ function check_receipt(frm) {
 		})
 		.then(({ message }) => {
 			const changed =
-				message.receipt_status !== receipt_status ||
+				message.filing_status !== filing_status ||
+				(message.receipt_status || "") !== (receipt_status || "") ||
 				(message.token_number || "") !== (token_number || "");
 			if (changed && frm.doc.name === name && !frm.is_dirty()) frm.reload_doc();
 		});

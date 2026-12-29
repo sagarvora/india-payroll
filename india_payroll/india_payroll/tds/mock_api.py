@@ -69,10 +69,11 @@ def _efile(method: str, rest: list, body: dict) -> dict:
 			"attempts_left": 5,
 		}
 	if action == "verify":
-		return {**filed, "receipt_status": "pending"}
+		return {**filed, "filing_status": "acknowledged", "receipt_status": "pending"}
 	if frappe.db.exists("TDS Return Action", {"job_id": job_id, "status": "succeeded"}):
 		return {
 			**filed,
+			"filing_status": "accepted",
 			"token_number": MOCK_TOKEN_NUMBER,
 			"receipt_status": "ready",
 			"receipt_url": f"{MOCK_SCHEME}receipt",

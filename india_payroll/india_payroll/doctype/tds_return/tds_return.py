@@ -95,7 +95,12 @@ class TDSReturn(Document):
 	def onload(self) -> None:
 		from india_payroll.india_payroll.tds.api_client import get_last_failed_request
 		from india_payroll.india_payroll.tds.efile import needs_token_number
-		from india_payroll.india_payroll.tds.filing import filed_job, unconfirmed_step, unsupported_reason
+		from india_payroll.india_payroll.tds.filing import (
+			awaits_portal,
+			filed_job,
+			unconfirmed_step,
+			unsupported_reason,
+		)
 		from india_payroll.india_payroll.tds.traces_filing import blocked_reason
 
 		self.set_onload("api_error", get_last_failed_request(self.doctype, self.name))
@@ -104,6 +109,7 @@ class TDSReturn(Document):
 		self.set_onload("unconfirmed_step", unconfirmed_step(self))
 		self.set_onload("filed_step", filed_job(self)[0])
 		self.set_onload("needs_token_number", needs_token_number(self))
+		self.set_onload("awaits_portal", awaits_portal(self))
 
 	def validate(self) -> None:
 		self.set_missing_deductor_values()

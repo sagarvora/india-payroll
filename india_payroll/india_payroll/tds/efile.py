@@ -12,7 +12,8 @@ drives these calls:
 
 If the portal does not answer the submit, the job is `verifying` for up to 10 minutes while
 the API looks for the statement in the portal's list of filed forms. The token number and
-the receipt come from that list too, some minutes after the filing.
+the receipt come from that list too, some minutes after the filing. So does the portal's
+check of the file, which can still reject the return.
 
 The password and the code are only ever passed on: not stored, queued or logged.
 """
@@ -60,6 +61,7 @@ VIEW_FIELDS = (
 	"acknowledgement_number",
 	"token_number",
 	"receipt_status",
+	"filing_status",
 	"error",
 )
 
@@ -168,12 +170,12 @@ def record_filing(return_name: str, token_number: str, filing_date: str) -> None
 
 @frappe.whitelist(methods=["POST"])
 def check_receipt(return_name: str) -> dict:
-	"""Ask for the token number and the receipt now, not at the next scheduled poll."""
+	"""Ask what the portal made of the filing now, not at the next scheduled poll."""
 	doc = frappe.get_doc("TDS Return", return_name)
 	doc.check_permission("write")
 	poll_receipt(doc.name)
 	doc.reload()
-	return {"receipt_status": doc.receipt_status, "token_number": doc.token_number}
+	return {key: doc.get(key) for key in ("filing_status", "receipt_status", "token_number")}
 
 
 @frappe.whitelist(methods=["POST"])

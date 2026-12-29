@@ -31,6 +31,7 @@ from urllib.parse import quote
 import frappe
 from frappe import _, _lt
 from frappe.utils import (
+	add_to_date,
 	cint,
 	convert_utc_to_system_timezone,
 	flt,
@@ -107,6 +108,9 @@ FAILED = "failed"
 # The portal did not answer the submit, so the statement may or may not be filed.
 UNCONFIRMED = "unconfirmed"
 
+# The e-filing portal took the statement, then refused its file. Nothing is filed.
+REJECTED = "rejected"
+
 # A request to TRACES in one of these has not been submitted.
 NOT_SUBMITTED = ("preparing", "ready", "awaiting_code")
 
@@ -120,11 +124,15 @@ RECEIPT_UNAVAILABLE = "Unavailable"
 # is pending there is no limit here: it ends that by itself.
 MAX_RECEIPT_AGE_HOURS = 24
 
+# The receipt can come before the portal has checked the file. The API looks for the result
+# for 15 minutes after the filing, or longer when several returns are filed in a row.
+MAX_OUTCOME_MINUTES = 60
+
 # The API's error code for a job it does not have.
 JOB_UNKNOWN = "not_found"
 
 # Local outcomes that close a filing-log row without the API reaching a verdict.
-LOCAL_CLOSED_STATUSES = frozenset({"skipped", "abandoned", "timed_out", "cancelled", UNCONFIRMED})
+LOCAL_CLOSED_STATUSES = frozenset({"skipped", "abandoned", "timed_out", "cancelled", UNCONFIRMED, REJECTED})
 
 TERMINAL_ACTION_STATUSES = LOCAL_CLOSED_STATUSES | {SUCCEEDED, FAILED}
 
@@ -238,12 +246,12 @@ def _check_precondition(doc, step: str) -> None:
 
 
 def _is_validated(doc) -> bool:
-	"""True when validation passed or was skipped, also if generating the FVU failed after it."""
+	"""True when validation passed or was skipped, also if a later step failed or the portal rejected the return."""
 	if doc.filing_status in FVU_READY_STATUSES:
 		return True
 	label = STEP_SPECS["validate"]["label"]
 	rows = [row.status for row in doc.filing_actions if row.request_type == label]
-	return doc.filing_status == "Failed" and bool(rows) and rows[-1] in (SUCCEEDED, "skipped")
+	return doc.filing_status in ("Failed", "Rejected") and bool(rows) and rows[-1] in (SUCCEEDED, "skipped")
 
 
 def skip_validation(docname: str, reason: str) -> None:
@@ -441,6 +449,16 @@ def poll_open_jobs() -> None:
 	awaiting_receipt = frappe.get_all(
 		"TDS Return",
 		filters={"docstatus": ["<", 2], "receipt_status": RECEIPT_PENDING},
+		pluck="name",
+	)
+	awaiting_receipt += frappe.get_all(
+		"TDS Return",
+		filters={
+			"docstatus": ["<", 2],
+			"filing_status": "Filed",
+			"receipt_status": RECEIPT_RECEIVED,
+			"filing_date": [">", add_to_date(now_datetime(), minutes=-MAX_OUTCOME_MINUTES)],
+		},
 		pluck="name",
 	)
 	for poll, name in [(poll_return, n) for n in open_jobs] + [(poll_receipt, n) for n in awaiting_receipt]:
@@ -727,9 +745,9 @@ def _result_traces(doc, client: TDSClient, data: dict) -> str | None:
 
 # ------------------------------------------------------------------ receipt
 def poll_receipt(docname: str) -> None:
-	"""Ask for the token number and the receipt of a filed return, which may be submitted by now."""
+	"""Ask what the portal made of a filed return, which may be submitted by now."""
 	doc = frappe.get_doc("TDS Return", docname)
-	if doc.receipt_status != RECEIPT_PENDING:
+	if not awaits_portal(doc):
 		return
 
 	step, job_id = filed_job(doc)
@@ -747,6 +765,8 @@ def poll_receipt(docname: str) -> None:
 		)
 	except frappe.ValidationError as e:
 		frappe.clear_last_message()
+		if doc.receipt_status != RECEIPT_PENDING:
+			return
 		waited = time_diff_in_seconds(now_datetime(), get_datetime(doc.filing_date))
 		if getattr(e, "code", None) == JOB_UNKNOWN or waited > MAX_RECEIPT_AGE_HOURS * 3600:
 			doc.db_set("receipt_status", RECEIPT_UNAVAILABLE)
@@ -757,6 +777,14 @@ def poll_receipt(docname: str) -> None:
 
 def apply_receipt(doc, client: TDSClient, data: dict) -> None:
 	"""Save what the portal has given so far. Uses db_set: these fields are read-only after submit."""
+	if not awaits_portal(doc):
+		return
+
+	if data.get("filing_status") == REJECTED:
+		_reject_filing(doc, data.get("rejection_reason"))
+		return
+	if data.get("filing_status") == "accepted":
+		doc.set_status("Accepted", save=False)
 	if doc.receipt_status != RECEIPT_PENDING:
 		return
 
@@ -776,6 +804,42 @@ def apply_receipt(doc, client: TDSClient, data: dict) -> None:
 				return
 			frappe.log_error(title=f"TDS receipt could not be saved for {doc.name}")
 	doc.db_set("receipt_status", RECEIPT_RECEIVED if doc.receipt_file else RECEIPT_UNAVAILABLE)
+
+
+def awaits_portal(doc) -> bool:
+	"""True while the receipt, or the portal's check of an e-filed return, is still to come."""
+	if doc.receipt_status == RECEIPT_PENDING:
+		return True
+	return (
+		doc.filing_status == "Filed"
+		and doc.receipt_status == RECEIPT_RECEIVED
+		and filed_job(doc)[0] == "e_file"
+		and time_diff_in_seconds(now_datetime(), get_datetime(doc.filing_date)) < MAX_OUTCOME_MINUTES * 60
+	)
+
+
+def _reject_filing(doc, reason: str | None) -> None:
+	"""Nothing is filed after all, so the return can be corrected and filed again."""
+	message = _("The e-filing portal rejected this return. Its reason: {0}").format(
+		reason or _("none was given")
+	)
+	job_id = filed_job(doc)[1]
+	for row in doc.filing_actions:
+		if row.job_id == job_id:
+			row.db_set({"status": REJECTED, "message": message[:500]})
+
+	# The next filing gets its own. The rejected one's receipt stays in the attachments.
+	doc.db_set(
+		{
+			"filing_status": "Rejected",
+			"filing_date": None,
+			"token_number": None,
+			"receipt_status": "",
+			"receipt_file": None,
+			"validation_issues": _issues([message]),
+		}
+	)
+	telemetry.on_filing_step_finished(doc, "e_file", REJECTED)
 
 
 def _attach_receipt(doc, content: bytes) -> None:

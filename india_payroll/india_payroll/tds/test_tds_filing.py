@@ -1983,8 +1983,63 @@ class TestReceipt(_ReturnTestCase):
 		self._file()
 		self.use_api(_job("succeeded", **RECEIPT), files={"receipt.pdf": PDF})
 		self.assertEqual(
-			efile.check_receipt(self.doc.name), {"receipt_status": "Received", "token_number": TOKEN_NUMBER}
+			efile.check_receipt(self.doc.name),
+			{"filing_status": "Filed", "receipt_status": "Received", "token_number": TOKEN_NUMBER},
 		)
+
+	def test_the_portal_accepts_the_file(self):
+		self._file(**FILED, filing_status="acknowledged")
+		self._poll_receipt(_job("succeeded", **RECEIPT, filing_status="accepted"))
+		self.assertEqual(self.doc.filing_status, "Accepted")
+		self.assertEqual(self._state(), ("Received", TOKEN_NUMBER, True))
+		self.assertEqual(self._poll_receipt().calls, [], "nothing more to ask for")
+		self.doc.submit()
+
+	def test_a_rejected_return_can_be_filed_again(self):
+		self.doc.add_action(filing.STEP_SPECS["validate"]["label"], "succeeded")
+		self._file(**FILED, filing_status="acknowledged")
+		reason = "Line No 1 - Invalid File Type"
+		self._poll_receipt(_job("succeeded", **RECEIPT, filing_status="rejected", rejection_reason=reason))
+		self.assertEqual(self.doc.filing_status, "Rejected")
+		self.assertEqual(self._state(), ("", None, False))
+		self.assertIsNone(self.doc.filing_date)
+		self.assertIn(reason, self.doc.validation_issues)
+		self.assertEqual(self.doc.filing_actions[-1].status, "rejected")
+		self.assertIn(reason, self.doc.filing_actions[-1].message)
+		self.assertRaises(frappe.ValidationError, self.doc.submit)
+		self.assertEqual(self._poll_receipt().calls, [])
+
+		# Another filing starts without the question for one that may have gone through.
+		self.doc.reload()
+		self.assertIsNone(filing.unconfirmed_step(self.doc))
+		self.assertTrue(filing._is_validated(self.doc))
+		self._open("e_file", "awaiting_code")
+		self.use_api(_job("succeeded", **RECEIPT, filing_status="accepted"), files={"receipt.pdf": PDF})
+		self._poll()
+		self.assertEqual((self.doc.filing_status, self.doc.token_number), ("Accepted", TOKEN_NUMBER))
+
+	def test_a_rejection_after_the_receipt_and_the_submit(self):
+		self._file(**RECEIPT, filing_status="acknowledged")
+		self.doc.db_set("filing_date", now_datetime())
+		self.doc.submit()
+		self._poll_receipt(*[_response(503)] * 3)
+		self.assertEqual(self._state(), ("Received", TOKEN_NUMBER, True))
+
+		self._poll_receipt(_job("succeeded", **RECEIPT, filing_status="rejected", rejection_reason=None))
+		self.assertEqual((self.doc.docstatus, self.doc.filing_status), (1, "Rejected"))
+		self.assertEqual(self._state(), ("", None, False))
+
+		self.doc.cancel()
+		amended = frappe.copy_doc(self.doc)
+		amended.amended_from = self.doc.name
+		amended.insert()
+		self.assertTrue(amended.name)
+
+	def test_the_portals_check_is_not_awaited_for_ever(self):
+		self._file(**RECEIPT, filing_status="acknowledged")
+		self.doc.db_set("filing_date", add_to_date(now_datetime(), minutes=-61))
+		self.assertEqual(self._poll_receipt().calls, [])
+		self.assertEqual(self.doc.filing_status, "Filed")
 
 	def test_the_receipt_is_not_read_for_the_old_number(self):
 		self.assertTrue(frappe.get_meta("TDS Return").get_field("acknowledgement_number").hidden)
